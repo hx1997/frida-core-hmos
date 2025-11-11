@@ -286,12 +286,12 @@ if have_local_backend
       'linux' / 'supersu.vala',
     ]
 
-    if host_os == 'android'
+    #if host_os == 'android'
       subdir('linux' / 'agent' / 'system-server')
 
-      backend_vala_args_private += frida_selinux_vala_args
-      backend_libs += frida_selinux
-      backend_deps += frida_selinux_dep
+      #backend_vala_args_private += frida_selinux_vala_args
+      #backend_libs += frida_selinux
+      #backend_deps += frida_selinux_dep
 
       android_data = custom_target('frida-data-android',
         input: [
@@ -312,7 +312,7 @@ if have_local_backend
         ],
       )
       backend_sources += [android_data]
-    endif
+    #endif
 
     helper_backend_sources = [
       'linux' / 'frida-helper-backend.vala',

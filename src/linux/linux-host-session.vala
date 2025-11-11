@@ -32,11 +32,11 @@ namespace Frida {
 
 		private AgentDescriptor? agent;
 
-#if ANDROID
+//#if ANDROID
 		private RoboLauncher robo_launcher;
 		internal SystemServerAgent system_server_agent;
 		private CrashMonitor? crash_monitor;
-#endif
+//#endif
 
 #if !ANDROID
 		private ApplicationEnumerator application_enumerator = new ApplicationEnumerator ();
@@ -73,7 +73,7 @@ namespace Frida {
 				tempdir);
 #endif
 
-#if ANDROID
+//#if ANDROID
 			system_server_agent = new SystemServerAgent (this);
 			system_server_agent.unloaded.connect (on_system_server_agent_unloaded);
 
@@ -85,7 +85,7 @@ namespace Frida {
 				crash_monitor = new CrashMonitor ();
 				crash_monitor.process_crashed.connect (on_process_crashed);
 			}
-#endif
+//#endif
 		}
 
 		public override async void preload (Cancellable? cancellable) throws Error, IOError {
@@ -97,14 +97,14 @@ namespace Frida {
 		}
 
 		public override async void close (Cancellable? cancellable) throws IOError {
-#if ANDROID
+//#if ANDROID
 			yield robo_launcher.close (cancellable);
 			robo_launcher.spawn_added.disconnect (on_robo_launcher_spawn_added);
 			robo_launcher.spawn_removed.disconnect (on_robo_launcher_spawn_removed);
 
 			system_server_agent.unloaded.disconnect (on_system_server_agent_unloaded);
 			yield system_server_agent.close (cancellable);
-#endif
+//#endif
 
 			yield base.close (cancellable);
 
@@ -271,57 +271,57 @@ namespace Frida {
 		}
 
 		public override async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
-#if ANDROID
+//#if ANDROID
 			yield robo_launcher.enable_spawn_gating (cancellable);
-#else
-			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
-#endif
+//#else
+//			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
+//#endif
 		}
 
 		public override async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
-#if ANDROID
+//#if ANDROID
 			yield robo_launcher.disable_spawn_gating (cancellable);
-#else
-			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
-#endif
+//#else
+//			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
+//#endif
 		}
 
 		public override async HostSpawnInfo[] enumerate_pending_spawn (Cancellable? cancellable) throws Error, IOError {
-#if ANDROID
+//#if ANDROID
 			return robo_launcher.enumerate_pending_spawn ();
-#else
-			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
-#endif
+//#else
+//			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
+//#endif
 		}
 
 		public override async uint spawn (string program, HostSpawnOptions options, Cancellable? cancellable)
 				throws Error, IOError {
-#if ANDROID
+//#if ANDROID
 			if (!program.has_prefix ("/"))
 				return yield robo_launcher.spawn (program, options, cancellable);
-#endif
+//#endif
 
 			return yield helper.spawn (program, options, cancellable);
 		}
 
 		protected override bool try_handle_child (HostChildInfo info) {
-#if ANDROID
+//#if ANDROID
 			return robo_launcher.try_handle_child (info);
-#else
-			return false;
-#endif
+//#else
+//			return false;
+//#endif
 		}
 
 		protected override void notify_child_resumed (uint pid) {
-#if ANDROID
+//#if ANDROID
 			robo_launcher.notify_child_resumed (pid);
-#endif
+//#endif
 		}
 
 		protected override void notify_child_gating_changed (uint pid, uint subscriber_count) {
-#if ANDROID
+//#if ANDROID
 			robo_launcher.notify_child_gating_changed (pid, subscriber_count);
-#endif
+//#endif
 		}
 
 		protected override async void prepare_exec_transition (uint pid, Cancellable? cancellable) throws Error, IOError {
@@ -401,7 +401,7 @@ namespace Frida {
 			return resource.get_file ().path;
 		}
 
-#if ANDROID
+//#if ANDROID
 		private void on_system_server_agent_unloaded (InternalAgent dead_agent) {
 			dead_agent.unloaded.disconnect (on_system_server_agent_unloaded);
 
@@ -434,14 +434,14 @@ namespace Frida {
 				crash_monitor.disable_crash_delivery_timeout (info.pid);
 			}
 		}
-#endif
+//#endif
 
 		private void on_output (uint pid, int fd, uint8[] data) {
 			output (pid, fd, data);
 		}
 	}
 
-#if ANDROID
+//#if ANDROID
 	private sealed class RoboLauncher : Object {
 		public signal void spawn_added (HostSpawnInfo info);
 		public signal void spawn_removed (HostSpawnInfo info);
@@ -522,7 +522,7 @@ namespace Frida {
 
 		public async uint spawn (string program, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
 			string package = program;
-
+stdout.puts("spawn called\n");
 			if (options.has_argv)
 				throw new Error.NOT_SUPPORTED ("The 'argv' option is not supported when spawning Android apps");
 
@@ -550,6 +550,7 @@ namespace Frida {
 				throw new Error.INVALID_OPERATION ("Spawn already in progress for the specified package name");
 
 			var request = new Promise<uint> ();
+stdout.printf("spawning %s\n", process_name);
 			spawn_requests[process_name] = request;
 
 			uint pid = 0;
@@ -582,13 +583,17 @@ namespace Frida {
 		}
 
 		public bool try_handle_child (HostChildInfo info) {
+FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+st.puts("try handle child\n");
+stdout.puts("try handle child\n");
 			var agent = zygote_agents[info.parent_pid];
 			if (agent == null)
 				return false;
 
 			uint pid = info.pid;
 			string identifier = info.identifier;
-
+st.printf("child id %s\n", identifier);
+stdout.printf("child id %s\n", identifier);
 			if (identifier == "usap32" || identifier == "usap64") {
 				handle_usap_child.begin (pid, identifier);
 				return true;
@@ -663,7 +668,8 @@ namespace Frida {
 
 			foreach (HostProcessInfo info in System.enumerate_processes (new ProcessQueryOptions ())) {
 				var name = info.name;
-				if (name == "zygote" || name == "zygote64" || name == "usap32" || name == "usap64") {
+				//if (name == "zygote" || name == "zygote64" || name == "usap32" || name == "usap64") {
+                                if (name == "appspawn") {
 					uint pid = info.pid;
 					if (zygote_agents.has_key (pid))
 						continue;
@@ -737,7 +743,8 @@ namespace Frida {
 			dead_agent.unloaded.disconnect (on_zygote_agent_unloaded);
 			zygote_agents.unset (dead_agent.pid);
 
-			if (dead_agent.name.has_prefix ("zygote") && ensure_request != null && ensure_request.future.ready)
+			//if (dead_agent.name.has_prefix ("zygote") && ensure_request != null && ensure_request.future.ready)
+                        if (dead_agent.name.has_prefix ("appspawn") && ensure_request != null && ensure_request.future.ready)
 				ensure_request = null;
 		}
 	}
@@ -775,13 +782,18 @@ namespace Frida {
 				yield ensure_loaded (cancellable);
 
 				try {
+                                        stdout.printf("begin enable child gating %u\n", pid);
 					yield session.enable_child_gating (cancellable);
+                                        stdout.printf("end enable child gating\n");
 				} catch (GLib.Error e) {
 					throw_dbus_error (e);
 				}
+                                stdout.printf("try end\n");
 #if ARM || ARM64
 			} finally {
+                                stdout.printf("resume syscall\n");
 				helper.resume_syscall.begin (pid, null);
+                                stdout.printf("end resume syscall\n");
 			}
 #endif
 		}
@@ -953,7 +965,8 @@ namespace Frida {
 		}
 
 		protected override async uint get_target_pid (Cancellable? cancellable) throws Error, IOError {
-			return LocalProcesses.get_pid ("system_server");
+			//return LocalProcesses.get_pid ("system_server");
+                        return LocalProcesses.get_pid ("foundation");
 		}
 
 		protected override async string? load_source (Cancellable? cancellable) throws Error, IOError {
@@ -1656,5 +1669,5 @@ namespace Frida {
 			return pid;
 		}
 	}
-#endif
+//#endif
 }

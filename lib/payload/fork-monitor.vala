@@ -55,12 +55,15 @@ namespace Frida {
 
 			unowned Gum.InvocationListener listener = this;
 
-#if ANDROID
-			if (get_executable_path ().has_prefix ("/system/bin/app_process")) {
+//#if ANDROID
+			FileStream st = FileStream.open("/data/local/tmp/fmon.txt","a");
+			st.printf("start fmon %s\n", get_executable_path ());
+			if (get_executable_path ().has_prefix ("/system/bin/appspawn")) {
+				st.puts("is appspawn");
 				try {
 					string cmdline;
 					FileUtils.get_contents ("/proc/self/cmdline", out cmdline);
-					if (cmdline == "zygote" || cmdline == "zygote64" || cmdline == "usap32" || cmdline == "usap64") {
+					/*if (cmdline == "zygote" || cmdline == "zygote64" || cmdline == "usap32" || cmdline == "usap64") {
 						var runtime = Gum.Process.find_module_by_name ("libandroid_runtime.so");
 						if (runtime != null) {
 							var set_argv0 = (void *) runtime.find_export_by_name ("_Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring");
@@ -76,12 +79,31 @@ namespace Frida {
 							if (setcontext != null)
 								interceptor.attach (setcontext, listener, (void *) HookId.SET_CTX);
 						}
+					}*/
+					st.printf("cmdline %s\n", cmdline);
+					if (cmdline == "appspawn") {
+						var runtime = Gum.Process.find_module_by_name ("libappspawn_common.z.so");
+						st.printf("runtime %p\n", runtime);
+						if (runtime != null) {
+							var set_argv0 = (void *) runtime.find_symbol_by_name ("SetProcessName");
+							st.printf("set argv0 %p\n", set_argv0);
+							if (set_argv0 != null) {
+								interceptor.attach (set_argv0, listener, (void *) HookId.SET_ARGV0);
+								child_recovery_behavior = DEFERRED_UNTIL_SET_ARGV0;
+							}
+
+							var setcontext = (void *) runtime.find_export_by_name ("SetUidGidFilter");
+							st.printf("set context %p\n", setcontext);
+							if (setcontext != null)
+								interceptor.attach (setcontext, listener, (void *) HookId.SET_CTX);
+						}
 					}
 				} catch (FileError e) {
+					st.puts("file error");
 				}
 			}
-#endif
-
+//#endif
+                        
 			interceptor.attach (fork_impl, listener, (void *) HookId.FORK);
 			interceptor.replace (vfork_impl, fork_impl);
 		}
@@ -100,7 +122,7 @@ namespace Frida {
 			switch (hook_id) {
 				case FORK:	on_fork_enter (context);	break;
 				case SET_ARGV0:	on_set_argv0_enter (context);	break;
-				case SET_CTX:   on_set_ctx_enter (context);	break;
+				case SET_CTX:   /*on_set_ctx_enter (context);*/	break;
 				default:	assert_not_reached ();
 			}
 		}
@@ -110,7 +132,7 @@ namespace Frida {
 			switch (hook_id) {
 				case FORK:	on_fork_leave (context);	break;
 				case SET_ARGV0:	on_set_argv0_leave (context);	break;
-				case SET_CTX:   on_set_ctx_leave (context);	break;
+				case SET_CTX:   /*on_set_ctx_leave (context);*/	break;
 				default:	assert_not_reached ();
 			}
 		}
@@ -118,11 +140,18 @@ namespace Frida {
 		public void on_fork_enter (Gum.InvocationContext context) {
 			state = FORKING;
 			identifier = null;
+                        //Gum.Arm64CpuContext *ctx = (Gum.Arm64CpuContext *)(context.cpu_context);
+                        //uint64 spawncontent = ctx->x[21];
+                        //uint32 mode = *(uint32 *)(spawncontent+28);
+                        FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+                        st.printf("fork enter");
 			handler.prepare_to_fork ();
 		}
 
 		public void on_fork_leave (Gum.InvocationContext context) {
 			int result = (int) context.get_return_value ();
+                        FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+                        st.printf("fork leave %d", result);
 			if (result != 0) {
 				handler.recover_from_fork_in_parent ();
 				state = IDLE;
@@ -138,6 +167,9 @@ namespace Frida {
 
 		public void on_set_argv0_enter (Gum.InvocationContext context) {
 			if (identifier == null) {
+				FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+	                        st.printf("set argv0 enter");
+				/*
 				void *** env = context.get_nth_argument (0);
 				void * name_obj = context.get_nth_argument (2);
 
@@ -151,10 +183,20 @@ namespace Frida {
 				identifier = name_utf8;
 
 				release_string_utf_chars (env, name_obj, name_utf8);
+				*/
 			}
 		}
 
 		public void on_set_argv0_leave (Gum.InvocationContext context) {
+			FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+                        st.printf("set argv0 leave");
+			if (identifier == null) {
+				var libc = Gum.Process.get_libc_module ();
+	                        var prctl = (void *) libc.find_export_by_name ("prctl");
+				char* name = new char[16];
+                                ((PrctlFunc)prctl)(16 /*PR_GET_NAME*/, name);
+                                st.printf("set argv0 %s", (string)name);
+			}
 			if (state == FORKING) {
 				handler.recover_from_fork_in_child (identifier);
 				state = IDLE;
@@ -162,14 +204,17 @@ namespace Frida {
 		}
 
 		public void on_set_ctx_enter (Gum.InvocationContext context) {
-			string * nice_name = context.get_nth_argument (3);
-			identifier = nice_name;
-
+			//string * nice_name = context.get_nth_argument (3);
+			//identifier = nice_name;
+FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+                        st.printf("on set ctx enter\n");
 			if (state == IDLE)
 				handler.prepare_to_specialize (identifier);
 		}
 
 		public void on_set_ctx_leave (Gum.InvocationContext context) {
+ FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+                        st.printf("on set ctx leave\n");
 			if (state == IDLE)
 				handler.recover_from_specialization (identifier);
 		}
@@ -179,6 +224,9 @@ namespace Frida {
 
 		[CCode (has_target = false)]
 		private delegate string * ReleaseStringUTFCharsFunc (void * env, void * str_obj, string * str_utf8);
+
+		[CCode (has_target = false)]
+                private delegate int PrctlFunc (int op, char *name);
 	}
 #endif
 

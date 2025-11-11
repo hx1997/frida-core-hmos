@@ -908,6 +908,9 @@ namespace Frida {
 #if !WINDOWS
 		public async HostChildId prepare_to_fork (uint parent_pid, Cancellable? cancellable, out uint parent_injectee_id,
 				out uint child_injectee_id, out GLib.Socket child_socket) throws Error, IOError {
+                        FileStream st = FileStream.open("/data/local/tmp/abcd.txt","w");
+                        st.printf("prepare to fork from pid %u\n", parent_pid);
+
 			if (!injectee_by_pid.has_key (parent_pid))
 				throw new Error.INVALID_ARGUMENT ("No injectee found for PID %u", parent_pid);
 			parent_injectee_id = injectee_by_pid[parent_pid];
@@ -921,6 +924,7 @@ namespace Frida {
 
 			Socket local_socket, remote_socket;
 			IOStream local_stream;
+                        st.puts("before socket");
 			try {
 				local_socket = new Socket.from_fd (fds[0]);
 				remote_socket = new Socket.from_fd (fds[1]);
@@ -931,11 +935,11 @@ namespace Frida {
 			}
 
 			var id = HostChildId (next_host_child_id++);
-
+                        st.puts("before start child conn");
 			start_child_connection.begin (id, local_stream);
 
 			child_socket = remote_socket;
-
+                        st.puts("after child conn");
 			return id;
 		}
 #endif

@@ -562,6 +562,8 @@ namespace Frida.Agent {
 				controller_proxy.set_default_timeout (int.MAX);
 				try {
 					yield controller.wait_for_permission_to_resume (fork_child_id, info, null);
+		FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+		st.puts("fin rec from fork end wait\n");
 				} catch (GLib.Error e) {
 					// The connection will/did get closed and we will unload...
 				}
@@ -585,6 +587,8 @@ namespace Frida.Agent {
 		}
 
 		private void prepare_to_specialize (string identifier) {
+	FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+	st.puts("prepare to spec\n");
 			schedule_idle (() => {
 				do_prepare_to_specialize.begin (identifier);
 				return false;
@@ -612,6 +616,8 @@ namespace Frida.Agent {
 		}
 
 		private void recover_from_specialization (string identifier) {
+FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
+st.puts("rec from spec\n");
 			resume_subsystems ();
 
 			transition_mutex.lock ();
@@ -634,7 +640,7 @@ namespace Frida.Agent {
 
 			while (transition_recovery_state != RECOVERED)
 				transition_cond.wait (transition_mutex);
-
+st.puts("end rec from spec\n");
 			transition_mutex.unlock ();
 		}
 

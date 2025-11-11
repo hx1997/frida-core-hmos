@@ -1,6 +1,10 @@
 #include "frida-helper-backend.h"
 
 #include <sys/syscall.h>
+#include <sys/stat.h>
+int lchmod(const char *path, mode_t mode) {
+    return chmod(path, mode);
+}
 
 gboolean
 _frida_syscall_satisfies (gint syscall_id, FridaLinuxSyscall mask)

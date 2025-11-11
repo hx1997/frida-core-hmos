@@ -858,6 +858,7 @@ namespace Frida {
 			uint local_pid = Posix.getpid ();
 			local_libc = ProcMapsSoEntry.find_by_path (local_pid, libc.path);
 			assert (local_libc != null);
+                        stdout.printf("local mmap %p, local libc 0x%llx\n", (void*)libc.find_export_by_name ("mmap"), local_libc.base_address);
 			mmap_offset = (uint64) (uintptr) libc.find_export_by_name ("mmap") - local_libc.base_address;
 			munmap_offset = (uint64) (uintptr) libc.find_export_by_name ("munmap") - local_libc.base_address;
 
@@ -1085,6 +1086,7 @@ namespace Frida {
 			uint64 remote_mmap = 0;
 			uint64 remote_munmap = 0;
 			ProcMapsSoEntry? remote_libc = ProcMapsSoEntry.find_by_path (pid, local_libc.path);
+                        stdout.printf("pid %u local_libc %s\n", pid, local_libc.path);
 #if ANDROID
 			bool same_libc = false;
 			if (remote_libc != null) {
@@ -1097,6 +1099,7 @@ namespace Frida {
 			bool same_libc = remote_libc != null && remote_libc.identity == local_libc.identity;
 #endif
 			if (same_libc) {
+                                stdout.printf("remote_libc base 0x%llx, mmap_offset 0x%llx", remote_libc.base_address, mmap_offset);
 				remote_mmap = remote_libc.base_address + mmap_offset;
 				remote_munmap = remote_libc.base_address + munmap_offset;
 			}
@@ -2131,6 +2134,7 @@ namespace Frida {
 
 		public async uint64 allocate_memory (uint64 mmap_impl, size_t size, int prot, Cancellable? cancellable)
 				throws Error, IOError {
+                        stdout.printf("mmap: %llx\n", mmap_impl);
 			var builder = new RemoteCallBuilder (mmap_impl, saved_regs);
 			builder
 				.add_argument (0)
@@ -2140,8 +2144,11 @@ namespace Frida {
 				.add_argument (~0)
 				.add_argument (0);
 			RemoteCall call = builder.build (this);
+                        stdout.printf("size=0x%lx, prot=0x%x\n", size, prot);
 
 			RemoteCallResult res = yield call.execute (cancellable);
+                        stdout.printf("stop signal=%d\n", res.stop_signal);
+
 			if (res.status != COMPLETED)
 				throw new Error.NOT_SUPPORTED ("Unexpected crash while trying to allocate memory");
 			if (res.return_value == MAP_FAILED)

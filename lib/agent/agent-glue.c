@@ -13,6 +13,11 @@
 # include <gioopenssl.h>
 #endif
 
+#include <sys/stat.h>
+int lchmod(const char *path, mode_t mode) {
+    return chmod(path, mode);
+}
+
 void
 _frida_agent_environment_init (void)
 {

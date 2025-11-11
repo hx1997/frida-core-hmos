@@ -13,6 +13,11 @@
 # include <gioopenssl.h>
 #endif
 
+#include <sys/stat.h>
+int lchmod(const char *path, mode_t mode) {
+    return chmod(path, mode);
+}
+
 #ifdef HAVE_DARWIN
 static void frida_parse_apple_parameters (const gchar * apple[], gboolean * found_range, GumMemoryRange * range, gchar ** config_data);
 #endif
