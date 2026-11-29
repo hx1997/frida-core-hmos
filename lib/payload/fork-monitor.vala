@@ -192,6 +192,13 @@ namespace Frida {
 			FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
                         st.printf("set argv0 leave");
 
+			/*if (identifier == null) {
+				var libc = Gum.Process.get_libc_module ();
+	                        var prctl = (void *) libc.find_export_by_name ("prctl");
+				char* name = new char[16];
+                                ((PrctlFunc)prctl)(16, name);
+                                st.printf("set argv0 %s", (string)name);
+			}*/
 			if (state == FORKING) {
 				handler.recover_from_fork_in_child (identifier);
 				state = IDLE;
