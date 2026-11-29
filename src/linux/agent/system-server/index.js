@@ -16,10 +16,7 @@ rpc.exports = {
   enumerateApplications(identifiers, scope) {
   },
   getProcessName(pkgName, uid) {
-      var f = new File('/proc/self/cmdline', 'r')
-      var name = f.readLine()
-      f.close()
-      return name
+      return 'foundation'
   },
   getProcessParameters(pids, scope) {
   },

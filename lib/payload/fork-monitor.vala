@@ -169,6 +169,7 @@ namespace Frida {
 			if (identifier == null) {
 				FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
 	                        st.printf("set argv0 enter");
+				identifier = "foundation";
 				/*
 				void *** env = context.get_nth_argument (0);
 				void * name_obj = context.get_nth_argument (2);
@@ -190,13 +191,7 @@ namespace Frida {
 		public void on_set_argv0_leave (Gum.InvocationContext context) {
 			FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
                         st.printf("set argv0 leave");
-			if (identifier == null) {
-				var libc = Gum.Process.get_libc_module ();
-	                        var prctl = (void *) libc.find_export_by_name ("prctl");
-				char* name = new char[16];
-                                ((PrctlFunc)prctl)(16 /*PR_GET_NAME*/, name);
-                                st.printf("set argv0 %s", (string)name);
-			}
+
 			if (state == FORKING) {
 				handler.recover_from_fork_in_child (identifier);
 				state = IDLE;
