@@ -1072,8 +1072,77 @@ namespace Frida {
 			return agent;
 		}
 
+		/*
+		 * On musl the interpreter is also libc, so the bootstrap probe sees libc as
+		 * "already loaded" right after exec -- before the linker has run __init_tls().
+		 * Injecting there makes the loader call pthread_create(), whose prologue reads
+		 * the TLS canary through %fs:0x28 and faults while the TLS base is still zero.
+		 *
+		 * This only concerns the spawn case: the kernel enters the interpreter, so the
+		 * program counter still equals AT_BASE + interpreter's e_entry. In that case wait
+		 * until the linker transfers control to the program's entry point, which it does
+		 * only after installing TLS, and which is still before preinit/constructors/main.
+		 *
+		 * A process that is merely running (e.g. attached while inside libc) never has the
+		 * program counter at the interpreter's entry, so it is left untouched.
+		 */
+		private async void wait_for_musl_tls (Cancellable? cancellable) throws Error, IOError {
+			uint64 entry = 0;
+			uint64 interp_base = 0;
+			read_auxv (out entry, out interp_base);
+			if (entry == 0 || interp_base == 0)
+				return;
+
+			uint8[] header;
+			try {
+				header = read_memory (interp_base, 64);
+			} catch (Error e) {
+				return;
+			}
+			if (header[0] != 0x7f || header[1] != 0x45 || header[2] != 0x4c || header[3] != 0x46)
+				return;
+
+			uint64 interp_entry = 0;
+			for (int i = 7; i >= 0; i--)
+				interp_entry = (interp_entry << 8) | header[24 + i];
+			if (saved_regs.program_counter != interp_base + interp_entry)
+				return;
+
+			yield resume_until_execution_reaches (entry, cancellable);
+		}
+
+		private void read_auxv (out uint64 entry, out uint64 interp_base) {
+			entry = 0;
+			interp_base = 0;
+
+			string data;
+			size_t length;
+			try {
+				FileUtils.get_contents ("/proc/%u/auxv".printf (pid), out data, out length);
+			} catch (FileError e) {
+				return;
+			}
+			if (length < 16)
+				return;
+
+			var pairs = (uint64 *) ((uint8 *) data);
+			var count = length / 16;
+			for (size_t i = 0; i != count; i++) {
+				uint64 type = pairs[i * 2];
+				uint64 value = pairs[i * 2 + 1];
+				if (type == 0)
+					break;
+				if (type == 9)			// AT_ENTRY
+					entry = value;
+				else if (type == 7)		// AT_BASE
+					interp_base = value;
+			}
+		}
+
 		private async BootstrapResult bootstrap (size_t loader_size, Cancellable? cancellable) throws Error, IOError {
 			var result = new BootstrapResult ();
+
+			yield wait_for_musl_tls (cancellable);
 
 			unowned uint8[] bootstrapper_code = Frida.Data.HelperBackend.get_bootstrapper_bin_blob ().data;
 			size_t bootstrapper_size = round_size_to_page_size (bootstrapper_code.length);
