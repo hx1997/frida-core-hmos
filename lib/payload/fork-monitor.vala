@@ -21,6 +21,20 @@ namespace Frida {
 		private ChildRecoveryBehavior child_recovery_behavior = NORMAL;
 		private string? identifier;
 
+		/* Runs in the forked child, so it must not use GLib or stdio. */
+		private static string read_proc (string path) {
+			var fd = Posix.open (path, Posix.O_RDONLY);
+			if (fd == -1)
+				return "";
+			var buf = new uint8[4096];
+			var n = Posix.read (fd, buf, buf.length - 1);
+			Posix.close (fd);
+			if (n <= 0)
+				return "";
+			buf[(int) n] = 0;
+			return ((string) buf).strip ();
+		}
+
 		private static void * fork_impl;
 		private static void * vfork_impl;
 
@@ -31,12 +45,11 @@ namespace Frida {
 
 		private enum ChildRecoveryBehavior {
 			NORMAL,
-			DEFERRED_UNTIL_SET_ARGV0
+			DEFERRED_UNTIL_SET_CONTEXT
 		}
 
 		private enum HookId {
 			FORK,
-			SET_ARGV0,
 			SET_CTX
 		}
 
@@ -56,10 +69,7 @@ namespace Frida {
 			unowned Gum.InvocationListener listener = this;
 
 //#if ANDROID
-			FileStream st = FileStream.open("/data/local/tmp/fmon.txt","a");
-			st.printf("start fmon %s\n", get_executable_path ());
 			if (get_executable_path ().has_prefix ("/system/bin/appspawn")) {
-				st.puts("is appspawn");
 				try {
 					string cmdline;
 					FileUtils.get_contents ("/proc/self/cmdline", out cmdline);
@@ -69,7 +79,7 @@ namespace Frida {
 							var set_argv0 = (void *) runtime.find_export_by_name ("_Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring");
 							if (set_argv0 != null) {
 								interceptor.attach (set_argv0, listener, (void *) HookId.SET_ARGV0);
-								child_recovery_behavior = DEFERRED_UNTIL_SET_ARGV0;
+								child_recovery_behavior = DEFERRED_UNTIL_SET_CONTEXT;
 							}
 						}
 
@@ -80,26 +90,21 @@ namespace Frida {
 								interceptor.attach (setcontext, listener, (void *) HookId.SET_CTX);
 						}
 					}*/
-					st.printf("cmdline %s\n", cmdline);
 					if (cmdline == "appspawn") {
 						var runtime = Gum.Process.find_module_by_name ("libappspawn_common.z.so");
-						st.printf("runtime %p\n", runtime);
 						if (runtime != null) {
-							var set_argv0 = (void *) runtime.find_symbol_by_name ("SetProcessName");
-							st.printf("set argv0 %p\n", set_argv0);
-							if (set_argv0 != null) {
-								interceptor.attach (set_argv0, listener, (void *) HookId.SET_ARGV0);
-								child_recovery_behavior = DEFERRED_UNTIL_SET_ARGV0;
+							/* appspawn switches the HAP SELinux domain in SpawnSetProperties,
+							 * on the fork thread, while the child is still single-threaded.
+							 * Recover the agent only after that switch has completed. */
+							var set_context = (void *) runtime.find_export_by_name ("SetSelinuxCon");
+							if (set_context != null) {
+								interceptor.attach (set_context, listener, (void *) HookId.SET_CTX);
+								child_recovery_behavior = DEFERRED_UNTIL_SET_CONTEXT;
 							}
-
-							var setcontext = (void *) runtime.find_export_by_name ("SetUidGidFilter");
-							st.printf("set context %p\n", setcontext);
-							if (setcontext != null)
-								interceptor.attach (setcontext, listener, (void *) HookId.SET_CTX);
 						}
 					}
 				} catch (FileError e) {
-					st.puts("file error");
+					/* Not appspawn's runtime layout: leave the default behaviour. */
 				}
 			}
 //#endif
@@ -121,8 +126,7 @@ namespace Frida {
 			var hook_id = (HookId) context.get_listener_function_data ();
 			switch (hook_id) {
 				case FORK:	on_fork_enter (context);	break;
-				case SET_ARGV0:	on_set_argv0_enter (context);	break;
-				case SET_CTX:   /*on_set_ctx_enter (context);*/	break;
+				case SET_CTX:	break;
 				default:	assert_not_reached ();
 			}
 		}
@@ -131,8 +135,7 @@ namespace Frida {
 			var hook_id = (HookId) context.get_listener_function_data ();
 			switch (hook_id) {
 				case FORK:	on_fork_leave (context);	break;
-				case SET_ARGV0:	on_set_argv0_leave (context);	break;
-				case SET_CTX:   /*on_set_ctx_leave (context);*/	break;
+				case SET_CTX:	on_set_ctx_leave (context);	break;
 				default:	assert_not_reached ();
 			}
 		}
@@ -143,15 +146,11 @@ namespace Frida {
                         //Gum.Arm64CpuContext *ctx = (Gum.Arm64CpuContext *)(context.cpu_context);
                         //uint64 spawncontent = ctx->x[21];
                         //uint32 mode = *(uint32 *)(spawncontent+28);
-                        FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-                        st.printf("fork enter");
 			handler.prepare_to_fork ();
 		}
 
 		public void on_fork_leave (Gum.InvocationContext context) {
 			int result = (int) context.get_return_value ();
-                        FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-                        st.printf("fork leave %d", result);
 			if (result != 0) {
 				handler.recover_from_fork_in_parent ();
 				state = IDLE;
@@ -165,60 +164,17 @@ namespace Frida {
 			}
 		}
 
-		public void on_set_argv0_enter (Gum.InvocationContext context) {
-			if (identifier == null) {
-				FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-	                        st.printf("set argv0 enter");
-				identifier = "foundation";
-				/*
-				void *** env = context.get_nth_argument (0);
-				void * name_obj = context.get_nth_argument (2);
-
-				var env_vtable = *env;
-
-				var get_string_utf_chars = (GetStringUTFCharsFunc) env_vtable[169];
-				var release_string_utf_chars = (ReleaseStringUTFCharsFunc) env_vtable[170];
-
-				var name_utf8 = get_string_utf_chars (env, name_obj);
-
-				identifier = name_utf8;
-
-				release_string_utf_chars (env, name_obj, name_utf8);
-				*/
-			}
-		}
-
-		public void on_set_argv0_leave (Gum.InvocationContext context) {
-			FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-                        st.printf("set argv0 leave");
-
-			/*if (identifier == null) {
-				var libc = Gum.Process.get_libc_module ();
-	                        var prctl = (void *) libc.find_export_by_name ("prctl");
-				char* name = new char[16];
-                                ((PrctlFunc)prctl)(16, name);
-                                st.printf("set argv0 %s", (string)name);
-			}*/
-			if (state == FORKING) {
-				handler.recover_from_fork_in_child (identifier);
-				state = IDLE;
-			}
-		}
-
-		public void on_set_ctx_enter (Gum.InvocationContext context) {
-			//string * nice_name = context.get_nth_argument (3);
-			//identifier = nice_name;
-FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-                        st.printf("on set ctx enter\n");
-			if (state == IDLE)
-				handler.prepare_to_specialize (identifier);
-		}
-
 		public void on_set_ctx_leave (Gum.InvocationContext context) {
- FileStream st = FileStream.open("/data/local/tmp/forkmon.txt","a");
-                        st.printf("on set ctx leave\n");
-			if (state == IDLE)
-				handler.recover_from_specialization (identifier);
+			if (state != FORKING)
+				return;
+
+			/* The HAP domain switch has completed on the fork thread while the
+			 * child was still single-threaded; only now may the agent start threads. */
+			if (identifier == null)
+				identifier = read_proc ("/proc/self/cmdline");
+
+			state = IDLE;
+			handler.recover_from_fork_in_child (identifier);
 		}
 
 		[CCode (has_target = false)]

@@ -544,7 +544,9 @@ stdout.puts("spawn called\n");
 
 			var system_server_agent = host_session.system_server_agent;
 
-			var process_name = yield system_server_agent.get_process_name (package, entrypoint.uid, cancellable);
+			/* The launched process reports the bundle name from /proc/self/cmdline,
+			 * which is what the child gating logic matches on. */
+			var process_name = package;
 
 			if (spawn_requests.has_key (process_name))
 				throw new Error.INVALID_OPERATION ("Spawn already in progress for the specified package name");
@@ -603,6 +605,15 @@ stdout.printf("child id %s\n", identifier);
 			if (spawn_requests.unset (identifier, out spawn_request)) {
 				spawn_request.resolve (pid);
 				return true;
+			}
+
+			/* Child processes of an application are named "<bundle>:<name>". */
+			foreach (var key in spawn_requests.keys) {
+				if (identifier.has_prefix (key + ":")) {
+					if (spawn_requests.unset (key, out spawn_request))
+						spawn_request.resolve (pid);
+					return true;
+				}
 			}
 
 			if (spawn_gating_enabled) {

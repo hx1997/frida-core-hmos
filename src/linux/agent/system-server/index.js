@@ -1,14 +1,57 @@
 let WantParseUri, startAbility;
 let AMS;
+let startAbilityArgCount = 0;
 const pendingLaunches = new Map();
 
-console.log('initting system server agent in PID', Process.id)
-var WantParseUriPtr = Module.getGlobalExportByName('_ZN4OHOS5AAFwk4Want12WantParseUriEPKc')
-WantParseUri = new NativeFunction(WantParseUriPtr, 'pointer', ['pointer'])
-var startAbilityPtr = Process.getModuleByName('libabilityms.z.so').getSymbolByName('_ZN4OHOS5AAFwk21AbilityManagerService12StartAbilityERKNS0_4WantEii')
-startAbility = new NativeFunction(startAbilityPtr, 'int', ['pointer', 'pointer', 'int', 'int'])
+const AMS_MODULE_NAME = 'libabilityms.z.so';
+const WANT_PARSE_URI_SYMBOL = '_ZN4OHOS5AAFwk4Want12WantParseUriEPKc';
+const AMS_INSTANCE_SYMBOL = '_ZN4OHOS5AAFwk21AbilityManagerService9instance_E';
+/* Newer releases add a trailing parameter to StartAbility; try both signatures. */
+const START_ABILITY_SYMBOLS = [
+  { name: '_ZN4OHOS5AAFwk21AbilityManagerService12StartAbilityERKNS0_4WantEii', argc: 3 },
+  { name: '_ZN4OHOS5AAFwk21AbilityManagerService12StartAbilityERKNS0_4WantEiim', argc: 4 },
+];
 
-AMS = Process.getModuleByName('libabilityms.z.so').getExportByName('_ZN4OHOS5AAFwk21AbilityManagerService9instance_E').readPointer()
+console.log('initting system server agent in PID', Process.id)
+
+function tryGetExport(module, name) {
+  try {
+    return module.getExportByName(name);
+  } catch (e) {
+    return null;
+  }
+}
+
+function resolveAms () {
+  if (WantParseUri !== undefined)
+    return;
+
+  const module = Process.getModuleByName(AMS_MODULE_NAME);
+
+  const wantParseUriPtr = Module.getGlobalExportByName(WANT_PARSE_URI_SYMBOL);
+  if (wantParseUriPtr === null)
+    throw new Error('WantParseUri is not available');
+  WantParseUri = new NativeFunction(wantParseUriPtr, 'pointer', ['pointer']);
+
+  for (const variant of START_ABILITY_SYMBOLS) {
+    const address = tryGetExport(module, variant.name);
+    if (address === null)
+      continue;
+    startAbility = (variant.argc === 3)
+      ? new NativeFunction(address, 'int', ['pointer', 'pointer', 'int', 'int'])
+      : new NativeFunction(address, 'int', ['pointer', 'pointer', 'int', 'int', 'uint64']);
+    startAbilityArgCount = variant.argc;
+    console.log('resolved StartAbility with ' + variant.argc + ' arguments');
+    break;
+  }
+  if (startAbilityArgCount === 0)
+    throw new Error('no supported StartAbility overload');
+
+  const instanceAddress = tryGetExport(module, AMS_INSTANCE_SYMBOL);
+  if (instanceAddress === null)
+    throw new Error('AbilityManagerService::instance_ is not available');
+  AMS = instanceAddress.readPointer();
+}
 
 rpc.exports = {
   getFrontmostApplication(scope) {
@@ -26,8 +69,11 @@ rpc.exports = {
   startActivity(pkgName, activity, uid) {
       try {
           performLaunchOperation(pkgName, uid, () => {
+              resolveAms();
               var want = make_want(pkgName, activity)
-              var ret = startAbility(AMS, want, 0xffffffff, 0xffffffff)
+              var ret = (startAbilityArgCount === 3)
+                  ? startAbility(AMS, want, 0xffffffff, 0xffffffff)
+                  : startAbility(AMS, want, 0xffffffff, 0xffffffff, 0)
               console.log('startAbility returns: ', ret)
           });
       } catch (e) {
@@ -91,13 +137,16 @@ function stripPrefix(str, prefix) {
 }
 
 function make_want(bundlename, abilityname) {
-    var strippedAbilityName = stripPrefix(abilityname, bundlename + '.')
     var want_header = '#Intent;'
     var want_end = ';end'
     var action_home = 'action.system.home'
     var entity_home = 'entity.system.home'
-    var uri = Memory.allocUtf8String(`${want_header}action=${action_home};entity=${entity_home};bundle=${bundlename};ability=${strippedAbilityName}${want_end}`)
-    console.log('making Want for bundle name', bundlename, ', ability', strippedAbilityName)
+    var hasAbility = (abilityname !== null) && (abilityname !== undefined) && (abilityname.length > 0)
+    var target = ''
+    if (hasAbility)
+        target = ';ability=' + stripPrefix(abilityname, bundlename + '.')
+    var uri = Memory.allocUtf8String(`${want_header}action=${action_home};entity=${entity_home};bundle=${bundlename}${target}${want_end}`)
+    console.log('making Want for bundle name', bundlename, ', ability', hasAbility ? target.substring(9) : '(implicit)')
     var want = WantParseUri(uri)
     if (want == null) {
         console.log('error making want')
