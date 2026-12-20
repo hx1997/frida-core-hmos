@@ -1,6 +1,10 @@
 let WantParseUri, startAbility;
 let AMS;
 let startAbilityArgCount = 0;
+let AppScheduler;
+let killApplication;
+let killApplicationArgCount = 0;
+let stringInit;
 const pendingLaunches = new Map();
 
 const AMS_MODULE_NAME = 'libabilityms.z.so';
@@ -10,6 +14,12 @@ const AMS_INSTANCE_SYMBOL = '_ZN4OHOS5AAFwk21AbilityManagerService9instance_E';
 const START_ABILITY_SYMBOLS = [
   { name: '_ZN4OHOS5AAFwk21AbilityManagerService12StartAbilityERKNS0_4WantEii', argc: 3 },
   { name: '_ZN4OHOS5AAFwk21AbilityManagerService12StartAbilityERKNS0_4WantEiim', argc: 4 },
+];
+
+const APP_SCHEDULER_INSTANCE_SYMBOL = '_ZN4OHOS16DelayedSingletonINS_5AAFwk12AppSchedulerEE9instance_E';
+const KILL_APPLICATION_SYMBOLS = [
+  { name: '_ZN4OHOS5AAFwk12AppScheduler15KillApplicationERKNSt3__h12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEEbiSA_', argc: 4 },
+  { name: '_ZN4OHOS5AAFwk12AppScheduler15KillApplicationERKNSt3__h12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEEbi', argc: 3 },
 ];
 
 console.log('initting system server agent in PID', Process.id)
@@ -53,6 +63,44 @@ function resolveAms () {
   AMS = instanceAddress.readPointer();
 }
 
+function resolveScheduler () {
+  if (AppScheduler !== undefined)
+    return;
+
+  const module = Process.getModuleByName(AMS_MODULE_NAME);
+  const instanceAddress = tryGetExport(module, APP_SCHEDULER_INSTANCE_SYMBOL);
+  if (instanceAddress === null)
+    throw new Error('AppScheduler instance is not available');
+  AppScheduler = instanceAddress.readPointer();
+
+  for (const variant of KILL_APPLICATION_SYMBOLS) {
+    const address = tryGetExport(module, variant.name);
+    if (address === null)
+      continue;
+    killApplication = (variant.argc === 4)
+      ? new NativeFunction(address, 'int', ['pointer', 'pointer', 'uchar', 'int', 'pointer'])
+      : new NativeFunction(address, 'int', ['pointer', 'pointer', 'uchar', 'int']);
+    killApplicationArgCount = variant.argc;
+    console.log('resolved KillApplication with ' + variant.argc + ' arguments');
+    break;
+  }
+  if (killApplicationArgCount === 0)
+    throw new Error('no supported KillApplication overload');
+}
+
+function makeStdString (text) {
+  if (stringInit === undefined) {
+    const libcxx = Process.getModuleByName('libc++.so');
+    stringInit = new NativeFunction(
+      libcxx.getExportByName('_ZNSt3__h12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcmm'),
+      'void', ['pointer', 'pointer', 'ulong', 'ulong']);
+  }
+
+  const buffer = Memory.alloc(32);
+  stringInit(buffer, Memory.allocUtf8String(text), text.length, text.length);
+  return buffer;
+}
+
 rpc.exports = {
   getFrontmostApplication(scope) {
   },
@@ -83,6 +131,17 @@ rpc.exports = {
   sendBroadcast(pkgName, receiver, action, uid) {
   },
   stopPackage(pkgName, uid) {
+      try {
+          resolveScheduler();
+          const ret = (killApplicationArgCount === 4)
+              ? killApplication(AppScheduler, makeStdString(pkgName), 0, 0, makeStdString('frida-hmos'))
+              : killApplication(AppScheduler, makeStdString(pkgName), 0, 0);
+          console.log('KillApplication returns: ', ret);
+          return ret === 0;
+      } catch (e) {
+          console.log('error stopping package:', e);
+          return false;
+      }
   },
   tryStopPackageByPid(pid) {
   },
@@ -116,17 +175,6 @@ function tryFinishLaunch(processName) {
   pendingLaunches.delete(processName);
   clearTimeout(timer);
   return true;
-}
-
-function make_std_string(str) {
-    var stdstr = Memory.alloc(0x20)
-    var size = (str.length << 1) & 1  // isTiny bit
-    var capacity = str.length
-    var ptr = Memory.allocUtf8String(str)
-    stdstr.writeUInt(size)
-    stdstr.add(0x8).writeUInt(capacity)
-    stdstr.add(0x10).writePointer(ptr)
-    return stdstr
 }
 
 function stripPrefix(str, prefix) {
