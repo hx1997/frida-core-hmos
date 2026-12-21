@@ -456,7 +456,12 @@ frida_probe_process (size_t page_size, FridaProcessLayout * layout)
     use_proc_fallback = true;
   }
 
-  if (use_proc_fallback)
+  /* musl 的解释器就是 libc。AT_BASE 指向真实加载映像，避免把 agent
+   * 保留的 ELF 整文件只读映射误认成 libc。 */
+  if (layout->rtld_flavor == FRIDA_RTLD_MUSL && layout->interpreter != NULL &&
+      layout->libc == NULL)
+    layout->libc = layout->interpreter;
+  else if (use_proc_fallback)
     frida_parse_file ("/proc/self/maps", frida_try_find_libc_from_maps_line, layout);
 
   return true;
