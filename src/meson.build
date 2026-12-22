@@ -100,34 +100,6 @@ if have_local_backend
     ]
     backend_vala_args += '--pkg=frida-gum-windows-1.0'
 
-    if host_is_ohos
-      subdir('linux' / 'agent' / 'system-server')
-
-      #backend_vala_args_private += frida_selinux_vala_args
-      #backend_libs += frida_selinux
-      #backend_deps += frida_selinux_dep
-
-      android_data = custom_target('frida-data-android',
-        input: [
-          'linux' / 'frida-android.resources',
-          system_server_js,
-        ],
-        output: [
-          'frida-data-android.vapi',
-          'frida-data-android.h',
-          'frida-data-android.c',
-          'frida-data-android-blob' + resource_blob_extension,
-        ],
-        command: [
-          resource_compiler_cmd_array,
-          '-c', '@INPUT0@',
-          '-o', meson.current_build_dir() / 'frida-data-android',
-          '@INPUT1@',
-        ],
-      )
-      backend_sources += [android_data]
-    endif
-
     helper_backend_sources = [
       'windows' / 'frida-helper-backend.vala',
       'windows' / 'frida-helper-backend-glue.c',
@@ -375,6 +347,30 @@ if have_local_backend
       ]
       backend_libs += frida_selinux
       backend_deps += frida_selinux_dep
+    endif
+
+    if host_is_ohos
+      subdir('linux' / 'agent' / 'system-server')
+
+      android_data = custom_target('frida-data-android',
+        input: [
+          'linux' / 'frida-android.resources',
+          system_server_js,
+        ],
+        output: [
+          'frida-data-android.vapi',
+          'frida-data-android.h',
+          'frida-data-android.c',
+          'frida-data-android-blob' + resource_blob_extension,
+        ],
+        command: [
+          resource_compiler_cmd_array,
+          '-c', '@INPUT0@',
+          '-o', meson.current_build_dir() / 'frida-data-android',
+          '@INPUT1@',
+        ],
+      )
+      backend_sources += [android_data]
     endif
 
     helper_backend_sources = [

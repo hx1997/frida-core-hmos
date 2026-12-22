@@ -274,6 +274,9 @@ endif
 
 host_is_prospero = host_os_family == 'freebsd' and cc.get_define('__PROSPERO__') != ''
 host_is_ohos = host_os_family == 'linux' and cc.get_define('__OHOS__') != ''
+if host_is_ohos
+  host_docks_mobile_devices = false
+endif
 prospero_crt_link_args = []
 if host_is_prospero
   cdata.set('HAVE_PROSPERO', 1)
@@ -677,7 +680,7 @@ foreach b : [['local', have_local_backend],
   endif
 endforeach
 
-if host_os_family == 'darwin' or host_os == 'android' or have_barebone_backend or have_compiler_backend
+if host_os_family == 'darwin' or host_os == 'android' or host_is_ohos or have_barebone_backend or have_compiler_backend
   node = find_program('node', version: '>=18.0.0', native: true, required: false)
   if not node.found()
     error('Need Node.js >= 18.0.0 to process JavaScript code at build time')
