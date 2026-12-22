@@ -1,6 +1,6 @@
 [wrap-git]
-url = https://github.com/frida/usrsctp.git
-revision = f459ae9d3700c06e59d709901e92c08e31c6e623
+url = https://github.com/frida-forks/usrsctp.git
+revision = bfd359be44adc76c55efacce9a2f71ff0a7f8cd4
 depth = 1
 
 [provide]

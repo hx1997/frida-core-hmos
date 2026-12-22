@@ -2,11 +2,15 @@
 
 #include "frida-tvos.h"
 
+#include <efni.h>
+
 #include <capstone.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #import <Foundation/Foundation.h>
+#include <gio/gunixinputstream.h>
+#include <gio/gunixoutputstream.h>
 #include <glib-unix.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -30,7 +34,6 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
-#include <util.h>
 
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
 # define _POSIX_SPAWN_DISABLE_ASLR 0x0100
@@ -80,7 +83,7 @@
     goto bsd_failure; \
   }
 
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
 # define CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 #else
 # define CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
@@ -165,7 +168,7 @@ struct _FridaSpawnInstance
 
   __Request__exception_raise_state_identity_t pending_request;
 
-  GumDarwinModule * dyld;
+  GumMachoModule * dyld;
   size_t dyld_size;
   FridaDyldFlavor dyld_flavor;
 
@@ -181,6 +184,7 @@ struct _FridaSpawnInstance
   mach_vm_address_t dyld_data;
 
   GumAddress modern_entry_address;
+  GumAddress sim_notify_address;
 
   /* V4+ */
   GumAddress notify_objc_init;
@@ -360,7 +364,7 @@ struct _FridaAgentEmitContext
   GumThumbWriter tw;
   GumArm64Writer aw;
 #endif
-  GumDarwinMapper * mapper;
+  GumMapper * mapper;
 };
 
 enum _FridaConvertThreadStateDirection
@@ -390,7 +394,7 @@ static gboolean frida_spawn_instance_is_libc_initialized (FridaSpawnInstance * s
 static void frida_spawn_instance_set_libc_initialized (FridaSpawnInstance * self);
 static kern_return_t frida_spawn_instance_create_dyld_data (FridaSpawnInstance * self);
 static void frida_spawn_instance_destroy_dyld_data (FridaSpawnInstance * self);
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
 static gboolean frida_pick_ios_tvos_bootstrapper (GumModule * module, gpointer user_data);
 #endif
 static void frida_spawn_instance_unset_helpers (FridaSpawnInstance * self);
@@ -405,9 +409,6 @@ static void frida_spawn_instance_disable_nth_breakpoint (FridaSpawnInstance * se
 static guint32 frida_spawn_instance_put_software_breakpoint (FridaSpawnInstance * self, GumAddress where, guint index);
 static guint32 frida_spawn_instance_overwrite_arm64_instruction (FridaSpawnInstance * self, GumAddress address, guint32 new_instruction);
 
-static void frida_make_pty (int fds[2]);
-static void frida_configure_terminal_attributes (gint fd);
-
 static FridaInjectInstance * frida_inject_instance_new (FridaDarwinHelperBackend * backend, guint id, guint pid);
 static FridaInjectInstance * frida_inject_instance_clone (const FridaInjectInstance * instance, guint id);
 static void frida_inject_instance_close (FridaInjectInstance * instance);
@@ -420,14 +421,15 @@ static void frida_inject_instance_join_posix_thread (FridaInjectInstance * self,
 static void frida_inject_instance_on_posix_thread_dead (void * context);
 
 static gboolean frida_agent_context_init (FridaAgentContext * self, const FridaAgentDetails * details, const FridaInjectPayloadLayout * layout,
-    mach_vm_address_t payload_base, mach_vm_size_t payload_size, GumDarwinModuleResolver * resolver, GumDarwinMapper * mapper, GError ** error);
-static gboolean frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleResolver * resolver, GumDarwinMapper * mapper,
+    mach_vm_address_t payload_base, mach_vm_address_t mapped_base, mach_vm_size_t mapped_size, GumDarwinModuleResolver * resolver,
+    GumMapper * mapper, GError ** error);
+static gboolean frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleResolver * resolver, GumMapper * mapper,
     GError ** error);
 
 static void frida_agent_context_emit_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 static void frida_agent_context_emit_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 
 static gboolean frida_convert_thread_state_for_task (mach_port_t task, thread_state_flavor_t flavor, gconstpointer in_state,
     mach_msg_type_number_t in_state_count, gpointer out_state, mach_msg_type_number_t * out_state_count, GError ** error);
@@ -447,8 +449,9 @@ static void frida_set_nth_hardware_breakpoint (gpointer state, guint n, GumAddre
 static void frida_set_hardware_single_step (gpointer debug_state, GumDarwinUnifiedThreadState * thread_state, gboolean enabled, GumCpuType cpu_type);
 static gboolean frida_is_hardware_breakpoint_support_working (void);
 
+static gboolean frida_find_restart_with_dyld_in_cache (const GumMachoSymbolDetails * details, gpointer user_data);
 static GumAddress frida_find_run_initializers_call (mach_port_t task, GumCpuType cpu_type, GumAddress start);
-static GHashTable * frida_find_modinit_strcmp_checks (mach_port_t task, GumDarwinModule * dyld);
+static GHashTable * frida_find_modinit_strcmp_checks (mach_port_t task, GumMachoModule * dyld);
 static GumAddress frida_find_function_end (mach_port_t task, GumCpuType cpu_type, GumAddress start, gsize max_size);
 static csh frida_create_capstone (GumCpuType cpu_type, GumAddress start);
 
@@ -491,7 +494,7 @@ frida_darwin_helper_backend_make_pipe_endpoints (guint local_task, guint remote_
 
     fcntl (fd, F_SETFD, FD_CLOEXEC);
     setsockopt (fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof (no_sigpipe));
-    frida_unix_socket_tune_buffer_sizes (fd);
+    efni_unix_socket_tune_buffer_sizes (fd);
   }
 
   status = fileport_makeport (sockets[0], &local_wrapper);
@@ -740,7 +743,7 @@ frida_darwin_helper_backend_mmap (guint task, GBytes * blob, FridaMappedLibraryB
   if (kr != KERN_SUCCESS)
     goto permission_denied;
 
-  kr = mach_vm_protect (task, mapped_address, aligned_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+  kr = mach_vm_protect (task, mapped_address, aligned_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
   if (kr != KERN_SUCCESS)
   {
     mach_vm_deallocate (task, mapped_address, aligned_size);
@@ -795,7 +798,8 @@ _frida_darwin_helper_backend_schedule_on_dispatch_queue (FridaDarwinHelperBacken
 
 guint
 _frida_darwin_helper_backend_spawn (FridaDarwinHelperBackend * self, const gchar * path,
-    FridaHostSpawnOptions * options, FridaStdioPipes ** pipes, GError ** error)
+    FridaHostSpawnOptions * options, GUnixInputStream * stdin_stream, GUnixOutputStream * stdout_stream,
+    GUnixOutputStream * stderr_stream, FridaStdioPipes ** pipes, GError ** error)
 {
   pid_t pid;
   FridaSpawnInstance * instance;
@@ -804,11 +808,16 @@ _frida_darwin_helper_backend_spawn (FridaDarwinHelperBackend * self, const gchar
   posix_spawnattr_t attributes;
   sigset_t signal_mask_set;
   short flags;
-  int stdin_pipe[2], stdout_pipe[2], stderr_pipe[2];
+  FridaFileDescriptor * in_fd = NULL;
+  FridaFileDescriptor * out_fd = NULL;
+  FridaFileDescriptor * err_fd = NULL;
+  GError * stdio_error = NULL;
   FridaAslr aslr = FRIDA_ASLR_AUTO;
   GVariant * aslr_value;
   gchar * old_cwd = NULL;
-  int result, spawn_errno;
+  int result;
+
+  *pipes = NULL;
 
   instance = frida_spawn_instance_new (self);
 
@@ -823,33 +832,22 @@ _frida_darwin_helper_backend_spawn (FridaDarwinHelperBackend * self, const gchar
 
   flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_START_SUSPENDED;
 
-  switch (options->stdio)
-  {
-    case FRIDA_STDIO_INHERIT:
-      *pipes = NULL;
+  *pipes = frida_make_stdio_pipes (options->stdio, TRUE, &in_fd, NULL, &out_fd, NULL, &err_fd, NULL, &stdio_error);
+  if (stdio_error != NULL)
+    goto propagate_stdio_error;
 
-      posix_spawn_file_actions_adddup2 (&file_actions, 0, 0);
-      posix_spawn_file_actions_adddup2 (&file_actions, 1, 1);
-      posix_spawn_file_actions_adddup2 (&file_actions, 2, 2);
-
-      break;
-
-    case FRIDA_STDIO_PIPE:
-      frida_make_pty (stdin_pipe);
-      frida_make_pty (stdout_pipe);
-      frida_make_pty (stderr_pipe);
-
-      *pipes = frida_stdio_pipes_new (stdin_pipe[1], stdout_pipe[0], stderr_pipe[0]);
-
-      posix_spawn_file_actions_adddup2 (&file_actions, stdin_pipe[0], 0);
-      posix_spawn_file_actions_adddup2 (&file_actions, stdout_pipe[1], 1);
-      posix_spawn_file_actions_adddup2 (&file_actions, stderr_pipe[1], 2);
-
-      break;
-
-    default:
-      g_assert_not_reached ();
-  }
+  if (stdin_stream != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, g_unix_input_stream_get_fd (stdin_stream), 0);
+  else if (in_fd != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, in_fd->handle, 0);
+  if (stdout_stream != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, g_unix_output_stream_get_fd (stdout_stream), 1);
+  else if (out_fd != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, out_fd->handle, 1);
+  if (stderr_stream != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, g_unix_output_stream_get_fd (stderr_stream), 2);
+  else if (err_fd != NULL)
+    posix_spawn_file_actions_adddup2 (&file_actions, err_fd->handle, 2);
 
   aslr_value = g_hash_table_lookup (options->aux, "aslr");
   if (aslr_value != NULL && !frida_parse_aslr_option (aslr_value, &aslr, error))
@@ -867,17 +865,9 @@ _frida_darwin_helper_backend_spawn (FridaDarwinHelperBackend * self, const gchar
   }
 
   result = posix_spawn (&pid, path, &file_actions, &attributes, argv, envp);
-  spawn_errno = errno;
 
   if (old_cwd != NULL)
     chdir (old_cwd);
-
-  if (options->stdio == FRIDA_STDIO_PIPE)
-  {
-    close (stdin_pipe[0]);
-    close (stdout_pipe[1]);
-    close (stderr_pipe[1]);
-  }
 
   posix_spawnattr_destroy (&attributes);
 
@@ -892,6 +882,11 @@ _frida_darwin_helper_backend_spawn (FridaDarwinHelperBackend * self, const gchar
 
   goto beach;
 
+propagate_stdio_error:
+  {
+    g_propagate_error (error, stdio_error);
+    goto early_failure;
+  }
 chdir_failed:
   {
     g_set_error (error,
@@ -904,7 +899,7 @@ chdir_failed:
   }
 spawn_failed:
   {
-    if (spawn_errno == EAGAIN)
+    if (result == EAGAIN)
     {
       g_set_error (error,
           FRIDA_ERROR,
@@ -918,7 +913,7 @@ spawn_failed:
           FRIDA_ERROR,
           FRIDA_ERROR_NOT_SUPPORTED,
           "Unable to spawn executable at '%s': %s",
-          path, g_strerror (spawn_errno));
+          path, g_strerror (result));
     }
 
     goto any_failure;
@@ -936,12 +931,18 @@ any_failure:
       kill (instance->pid, SIGKILL);
     frida_spawn_instance_close (instance);
 
+    g_clear_object (pipes);
+
     pid = 0;
 
     goto beach;
   }
 beach:
   {
+    g_clear_object (&in_fd);
+    g_clear_object (&out_fd);
+    g_clear_object (&err_fd);
+
     g_free (old_cwd);
     g_strfreev (envp);
     g_strfreev (argv);
@@ -971,7 +972,7 @@ invalid_pid:
   }
 }
 
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
 
 #import "springboard.h"
 
@@ -1057,6 +1058,8 @@ frida_darwin_helper_backend_launch_using_fbs (NSString * identifier, NSURL * url
   FridaSpringboardApi * api;
   NSMutableDictionary * debug_options, * open_options;
   FridaStdioPipes * pipes = NULL;
+  gchar * stdout_name = NULL;
+  gchar * stderr_name = NULL;
   GError * error = NULL;
   FridaAslr aslr = FRIDA_ASLR_AUTO;
   GVariant * aslr_value;
@@ -1092,22 +1095,12 @@ frida_darwin_helper_backend_launch_using_fbs (NSString * identifier, NSURL * url
   if (strlen (spawn_options->cwd) > 0)
     goto cwd_not_supported;
 
+  pipes = frida_make_stdio_pipes (spawn_options->stdio, FALSE, NULL, NULL, NULL, &stdout_name, NULL, &stderr_name, &error);
+  if (error != NULL)
+    goto failure;
+
   if (spawn_options->stdio == FRIDA_STDIO_PIPE)
   {
-    gint stdout_master, stdout_slave, stderr_master, stderr_slave;
-    gchar stdout_name[PATH_MAX], stderr_name[PATH_MAX];
-
-    openpty (&stdout_master, &stdout_slave, stdout_name, NULL, NULL);
-    openpty (&stderr_master, &stderr_slave, stderr_name, NULL, NULL);
-
-    pipes = frida_stdio_pipes_new (-1, stdout_master, stderr_master);
-
-    frida_configure_terminal_attributes (stdout_master);
-    frida_configure_terminal_attributes (stderr_master);
-
-    frida_stdio_pipes_retain (pipes, stdout_slave);
-    frida_stdio_pipes_retain (pipes, stderr_slave);
-
     chmod (stdout_name, 0666);
     chmod (stderr_name, 0666);
 
@@ -1174,7 +1167,7 @@ frida_darwin_helper_backend_launch_using_fbs (NSString * identifier, NSURL * url
     }
   });
 
-  return;
+  goto beach;
 
 envp_not_supported:
   {
@@ -1195,6 +1188,16 @@ cwd_not_supported:
 failure:
   {
     on_complete (NULL, error, on_complete_target);
+
+    g_clear_object (&pipes);
+
+    goto beach;
+  }
+beach:
+  {
+    g_free (stdout_name);
+    g_free (stderr_name);
+
     return;
   }
 }
@@ -1627,6 +1630,22 @@ beach:
   return prewarm_active;
 }
 
+guint
+_frida_darwin_helper_backend_lookup_pid (const gchar * identifier)
+{
+  gint pid;
+  NSAutoreleasePool * pool;
+
+  pool = [[NSAutoreleasePool alloc] init];
+
+  pid = [[_frida_get_springboard_api ()->FBSSystemService sharedService]
+      pidForApplication:[NSString stringWithUTF8String:identifier]];
+
+  [pool release];
+
+  return MAX (pid, 0);
+}
+
 static guint8 *
 frida_skip_string (guint8 * cursor, guint8 * end)
 {
@@ -1695,17 +1714,17 @@ frida_darwin_helper_backend_is_application_process (guint pid)
 {
   gboolean is_app;
   gchar path[PROC_PIDPATHINFO_MAXSIZE];
-  GumDarwinModule * module;
+  GumMachoModule * module;
 
   if (proc_pidpath (pid, path, sizeof (path)) <= 0)
     return FALSE;
 
-  module = gum_darwin_module_new_from_file (path, GUM_CPU_INVALID, GUM_PTRAUTH_INVALID, GUM_DARWIN_MODULE_FLAGS_HEADER_ONLY, NULL);
+  module = gum_macho_module_new_from_file (path, GUM_CPU_INVALID, GUM_PTRAUTH_INVALID, GUM_MACHO_MODULE_FLAGS_HEADER_ONLY, NULL);
   if (module == NULL)
     return FALSE;
 
   is_app = FALSE;
-  gum_darwin_module_enumerate_dependencies (module, (GumFoundDependencyFunc) frida_find_uikit, &is_app);
+  gum_macho_module_enumerate_dependencies (module, (GumFoundDependencyFunc) frida_find_uikit, &is_app);
 
   g_object_unref (module);
 
@@ -1747,6 +1766,12 @@ _frida_darwin_helper_backend_kill_application (const gchar * identifier)
   return 0;
 }
 
+guint
+_frida_darwin_helper_backend_lookup_pid (const gchar * identifier)
+{
+  return 0;
+}
+
 gboolean
 frida_darwin_helper_backend_is_application_process (guint pid)
 {
@@ -1755,8 +1780,8 @@ frida_darwin_helper_backend_is_application_process (guint pid)
 
 #endif
 
-gboolean
-_frida_darwin_helper_backend_is_suspended (guint task, GError ** error)
+gint
+frida_darwin_helper_backend_get_suspend_count (guint task, GError ** error)
 {
   mach_task_basic_info_data_t info;
   mach_msg_type_number_t info_count = MACH_TASK_BASIC_INFO_COUNT;
@@ -1773,7 +1798,7 @@ _frida_darwin_helper_backend_is_suspended (guint task, GError ** error)
 
   CHECK_MACH_RESULT (kr, ==, KERN_SUCCESS, "task_info");
 
-  return info.suspend_count >= 1;
+  return info.suspend_count;
 
 mach_failure:
   {
@@ -1792,7 +1817,21 @@ mach_failure:
           "Unexpected error while interrogating target process (%s returned '%s')",
           failed_operation, mach_error_string (kr));
     }
-    return FALSE;
+    return -1;
+  }
+}
+
+void
+frida_darwin_helper_backend_suspend_process_fast (guint task, GError ** error)
+{
+  kern_return_t kr;
+
+  kr = task_suspend (task);
+  if (kr != KERN_SUCCESS)
+  {
+    g_set_error (error, FRIDA_ERROR, FRIDA_ERROR_NOT_SUPPORTED,
+        "Unexpected error while suspending process: %s",
+        mach_error_string (kr));
   }
 }
 
@@ -1881,14 +1920,14 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
   mach_msg_type_number_t state_count = GUM_DARWIN_THREAD_STATE_COUNT;
   thread_state_flavor_t state_flavor = GUM_DARWIN_THREAD_STATE_FLAVOR;
   GumAddress dyld_start, dyld_granularity, dyld_chunk, dyld_header;
-  GumAddress modern_entry_address, legacy_entry_address;
+  GumAddress modern_entry_address, legacy_entry_address, sim_notify_address;
   const gchar * launch_with_closure_names[] = {
     "__ZN4dyldL17launchWithClosureEPKN5dyld37closure13LaunchClosureEPK15DyldSharedCachePKNS0_11MachOLoadedEmiPPKcSD_SD_R11DiagnosticsPmSG_PbSH_",
     "__ZN4dyldL17launchWithClosureEPKN5dyld312launch_cache13binary_format7ClosureEPK15DyldSharedCachePK11mach_headermiPPKcSE_SE_PmSF_",
     "__ZN4dyldL17launchWithClosureEPKN5dyld37closure13LaunchClosureEPK15DyldSharedCachePKNS0_11MachOLoadedEmiPPKcSD_SD_PmSE_",
   };
-  GumDarwinModule * dyld;
-  const GumDarwinSegment * segment;
+  GumMachoModule * dyld;
+  const GumMachoSegment * segment;
   FridaExceptionPortSet * previous_ports;
   dispatch_source_t source;
 
@@ -2014,11 +2053,11 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
     g_free (magic);
   }
 
-  dyld = gum_darwin_module_new_from_memory ("/usr/lib/dyld", task, dyld_header, GUM_DARWIN_MODULE_FLAGS_NONE, NULL);
+  dyld = gum_macho_module_new_from_memory ("/usr/lib/dyld", task, dyld_header, GUM_MACHO_MODULE_FLAGS_NONE, NULL);
   instance->dyld = dyld;
   instance->dyld_size = 0;
   i = 0;
-  while ((segment = gum_darwin_module_get_nth_segment (dyld, i++)) != NULL)
+  while ((segment = gum_macho_module_get_nth_segment (dyld, i++)) != NULL)
   {
     if (strcmp (segment->name, "__TEXT") == 0)
     {
@@ -2027,26 +2066,26 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
     }
   }
 
-  modern_entry_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN5dyld44APIs19_libdyld_initializeEv");
+  modern_entry_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN5dyld44APIs19_libdyld_initializeEv");
   if (modern_entry_address == 0)
-    modern_entry_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN5dyld44APIs19_libdyld_initializeEPKNS_16LibSystemHelpersE");
+    modern_entry_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN5dyld44APIs19_libdyld_initializeEPKNS_16LibSystemHelpersE");
   instance->dyld_flavor = (modern_entry_address != 0) ? FRIDA_DYLD_V4_PLUS : FRIDA_DYLD_V3_MINUS;
   if (instance->dyld_flavor == FRIDA_DYLD_V4_PLUS)
   {
-    instance->notify_objc_init = gum_darwin_module_resolve_symbol_address (dyld, "__ZN5dyld412RuntimeState14notifyObjCInitEPKNS_6LoaderE");
+    instance->notify_objc_init = gum_macho_module_resolve_symbol_address (dyld, "__ZN5dyld412RuntimeState14notifyObjCInitEPKNS_6LoaderE");
     if (instance->notify_objc_init != 0)
       modern_entry_address = instance->notify_objc_init;
 
     instance->modern_entry_address = modern_entry_address;
     legacy_entry_address = 0;
 
-    instance->info_ptr_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZL12sProcessInfo");
+    instance->info_ptr_address = gum_macho_module_resolve_symbol_address (dyld, "__ZL12sProcessInfo");
     if (instance->info_ptr_address == 0)
     {
-      instance->info_ptr_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN5dyld412gProcessInfoE");
+      instance->info_ptr_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN5dyld412gProcessInfoE");
       if (instance->info_ptr_address == 0)
       {
-        instance->info_ptr_address = gum_darwin_module_resolve_symbol_address (dyld, "_gProcessInfo");
+        instance->info_ptr_address = gum_macho_module_resolve_symbol_address (dyld, "_gProcessInfo");
         if (instance->info_ptr_address == 0)
           goto dyld_probe_failed;
       }
@@ -2056,13 +2095,13 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
   {
     GumAddress launch_with_closure_address;
 
-    legacy_entry_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN4dyld24initializeMainExecutableEv");
+    legacy_entry_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN4dyld24initializeMainExecutableEv");
     modern_entry_address = 0;
 
     launch_with_closure_address = 0;
     for (i = 0; i != G_N_ELEMENTS (launch_with_closure_names) && launch_with_closure_address == 0; i++)
     {
-      launch_with_closure_address = gum_darwin_module_resolve_symbol_address (dyld, launch_with_closure_names[i]);
+      launch_with_closure_address = gum_macho_module_resolve_symbol_address (dyld, launch_with_closure_names[i]);
     }
 
     if (launch_with_closure_address != 0)
@@ -2072,13 +2111,13 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
 
     instance->modern_entry_address = modern_entry_address;
 
-    instance->dlopen_address = gum_darwin_module_resolve_symbol_address (dyld, "_dlopen");
+    instance->dlopen_address = gum_macho_module_resolve_symbol_address (dyld, "_dlopen");
     if (instance->dlopen_address == 0)
-      instance->dlopen_address = gum_darwin_module_resolve_symbol_address (dyld, "_dlopen_internal");
-    instance->register_helpers_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZL21registerThreadHelpersPKN4dyld16LibSystemHelpersE");
-    instance->dlerror_clear_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZL12dlerrorClearv");
-    instance->info_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN4dyld12gProcessInfoE");
-    instance->helpers_ptr_address = gum_darwin_module_resolve_symbol_address (dyld, "__ZN4dyld17gLibSystemHelpersE");
+      instance->dlopen_address = gum_macho_module_resolve_symbol_address (dyld, "_dlopen_internal");
+    instance->register_helpers_address = gum_macho_module_resolve_symbol_address (dyld, "__ZL21registerThreadHelpersPKN4dyld16LibSystemHelpersE");
+    instance->dlerror_clear_address = gum_macho_module_resolve_symbol_address (dyld, "__ZL12dlerrorClearv");
+    instance->info_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN4dyld12gProcessInfoE");
+    instance->helpers_ptr_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN4dyld17gLibSystemHelpersE");
     instance->do_modinit_strcmp_checks = frida_find_modinit_strcmp_checks (task, dyld);
 
     if (legacy_entry_address == 0 || instance->dlopen_address == 0 || instance->register_helpers_address == 0 ||
@@ -2101,6 +2140,9 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
       instance->ret_gadget |= 1;
   }
 
+  sim_notify_address = gum_macho_module_resolve_symbol_address (dyld, "__ZN5dyld4L29sim_notifyMonitorOfMainCalledEv");
+  instance->sim_notify_address = sim_notify_address;
+
   instance->ret_state = FRIDA_RET_FROM_HELPER;
 
   kr = frida_get_debug_state (child_thread, &instance->previous_debug_state, instance->cpu_type);
@@ -2112,20 +2154,12 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
     frida_spawn_instance_set_nth_breakpoint (instance, i++, legacy_entry_address, FRIDA_BREAKPOINT_REPEAT_ALWAYS);
   if (modern_entry_address != 0)
     frida_spawn_instance_set_nth_breakpoint (instance, i++, modern_entry_address, FRIDA_BREAKPOINT_REPEAT_ALWAYS);
+  if (sim_notify_address != 0)
+    frida_spawn_instance_set_nth_breakpoint (instance, i++, sim_notify_address, FRIDA_BREAKPOINT_REPEAT_ALWAYS);
   if (instance->dyld_flavor == FRIDA_DYLD_V4_PLUS)
   {
-    GumAddress restart_with_dyld_in_cache = gum_darwin_module_resolve_symbol_address (dyld,
-        "__ZN5dyld422restartWithDyldInCacheEPKNS_10KernelArgsEPKN6mach_o6HeaderEPK15DyldSharedCachePv");
-    if (restart_with_dyld_in_cache == 0)
-    {
-      restart_with_dyld_in_cache = gum_darwin_module_resolve_symbol_address (dyld,
-          "__ZN5dyld422restartWithDyldInCacheEPKNS_10KernelArgsEPKN5dyld39MachOFileEPK15DyldSharedCachePv");
-    }
-    if (restart_with_dyld_in_cache == 0)
-    {
-      restart_with_dyld_in_cache = gum_darwin_module_resolve_symbol_address (dyld,
-        "__ZN5dyld422restartWithDyldInCacheEPKNS_10KernelArgsEPKN5dyld39MachOFileEPv");
-    }
+    GumAddress restart_with_dyld_in_cache = 0;
+    gum_macho_module_enumerate_symbols (dyld, frida_find_restart_with_dyld_in_cache, &restart_with_dyld_in_cache);
     if (restart_with_dyld_in_cache != 0)
       frida_spawn_instance_set_nth_breakpoint (instance, i++, restart_with_dyld_in_cache, FRIDA_BREAKPOINT_REPEAT_NEVER);
   }
@@ -2141,7 +2175,11 @@ _frida_darwin_helper_backend_prepare_spawn_instance_for_injection (FridaDarwinHe
 
   previous_ports = &instance->previous_ports;
   kr = thread_swap_exception_ports (child_thread,
-      EXC_MASK_ALL,
+#if __has_feature (ptrauth_calls)
+      EXC_MASK_BAD_ACCESS | EXC_MASK_BREAKPOINT | EXC_MASK_CRASH,
+#else
+      EXC_MASK_BREAKPOINT | EXC_MASK_CRASH,
+#endif
       instance->server_port,
       EXCEPTION_DEFAULT,
       state_flavor,
@@ -2220,7 +2258,8 @@ _frida_darwin_helper_backend_inject_into_task (FridaDarwinHelperBackend * self, 
   mach_port_t self_task;
   FridaInjectInstance * instance;
   GumDarwinModuleResolver * resolver = NULL;
-  GumDarwinMapper * mapper = NULL;
+  GumMapper * mapper = NULL;
+  GumNativeProcessMemory * target = NULL;
   GError * io_error = NULL;
   FridaDarwinModuleDetails mapped_module;
   FridaAgentDetails details = { 0, };
@@ -2259,17 +2298,20 @@ _frida_darwin_helper_backend_inject_into_task (FridaDarwinHelperBackend * self, 
 #ifdef HAVE_MAPPER
   if (blob != NULL)
   {
-    mapper = gum_darwin_mapper_new_take_blob (path_or_name,
+    mapper = gum_mapper_new_take_blob (path_or_name,
         g_bytes_new_with_free_func (GSIZE_TO_POINTER (blob->address), blob->size,
             (GDestroyNotify) frida_mapper_library_blob_deallocate, frida_mapped_library_blob_dup (blob)),
-        resolver, &io_error);
+        GUM_MODULE_RESOLVER (resolver), &io_error);
   }
   else
   {
-    mapper = gum_darwin_mapper_new_from_file (path_or_name, resolver, &io_error);
+    mapper = gum_mapper_new_from_file (path_or_name, GUM_MODULE_RESOLVER (resolver), &io_error);
   }
   if (io_error != NULL)
     goto gum_failure;
+
+  target = gum_native_process_memory_new_remote (pid, GSIZE_TO_POINTER (task));
+  gum_mapper_set_target (mapper, GUM_PROCESS_MEMORY (target));
 #else
   (void) frida_mapper_library_blob_deallocate;
 #endif
@@ -2288,13 +2330,28 @@ _frida_darwin_helper_backend_inject_into_task (FridaDarwinHelperBackend * self, 
 
   base_payload_size = layout.stack_top_offset;
 
-  instance->payload_size = base_payload_size;
   if (mapper != NULL)
-    instance->payload_size += gum_darwin_mapper_size (mapper);
+  {
+    GumAddress extra_address;
+    const GumMemoryRange * range;
 
-  kr = mach_vm_allocate (task, &payload_address, instance->payload_size, VM_FLAGS_ANYWHERE);
-  CHECK_MACH_RESULT (kr, ==, KERN_SUCCESS, "mach_vm_allocate(payload)");
-  instance->payload_address = payload_address;
+    gum_mapper_map (mapper, base_payload_size, &extra_address, &io_error);
+    if (io_error != NULL)
+      goto gum_failure;
+    payload_address = extra_address;
+
+    range = gum_mapper_get_range (mapper);
+    instance->payload_address = range->base_address;
+    instance->payload_size = range->size;
+  }
+  else
+  {
+    kr = mach_vm_allocate (task, &payload_address, base_payload_size, VM_FLAGS_ANYWHERE);
+    CHECK_MACH_RESULT (kr, ==, KERN_SUCCESS, "mach_vm_allocate(payload)");
+
+    instance->payload_address = payload_address;
+    instance->payload_size = base_payload_size;
+  }
 
   kr = mach_vm_allocate (self_task, &agent_context_address, layout.data_size, VM_FLAGS_ANYWHERE);
   g_assert (kr == KERN_SUCCESS);
@@ -2309,11 +2366,7 @@ _frida_darwin_helper_backend_inject_into_task (FridaDarwinHelperBackend * self, 
 
   if (mapper != NULL)
   {
-    GumDarwinModule * module;
-
-    gum_darwin_mapper_map (mapper, payload_address + base_payload_size, &io_error);
-    if (io_error != NULL)
-      goto gum_failure;
+    GumMachoModule * module;
 
     g_object_get (mapper, "module", &module, NULL);
     mapped_module._mach_header_address = module->base_address;
@@ -2327,7 +2380,8 @@ _frida_darwin_helper_backend_inject_into_task (FridaDarwinHelperBackend * self, 
   kr = mach_vm_protect (task, payload_address + layout.stack_guard_offset, layout.stack_guard_size, FALSE, VM_PROT_NONE);
   CHECK_MACH_RESULT (kr, ==, KERN_SUCCESS, "mach_vm_protect");
 
-  if (!frida_agent_context_init (&agent_ctx, &details, &layout, payload_address, instance->payload_size, resolver, mapper, error))
+  if (!frida_agent_context_init (&agent_ctx, &details, &layout, payload_address, instance->payload_address, instance->payload_size,
+      resolver, mapper, error))
     goto failure;
 
   frida_agent_context_emit_mach_stub_code (&agent_ctx, mach_stub_code, resolver, mapper);
@@ -2502,6 +2556,7 @@ failure:
 beach:
   {
     g_clear_object (&mapper);
+    g_clear_object (&target);
     g_clear_object (&resolver);
 
     return result;
@@ -2669,7 +2724,7 @@ frida_inject_instance_on_mach_thread_dead (void * context)
 
     self->agent_context->posix_thread = MACH_PORT_NULL;
 
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
     port_might_be_guarded = gum_darwin_check_xnu_version (7938, 0, 0);
 #else
     port_might_be_guarded = FALSE;
@@ -2883,6 +2938,9 @@ frida_spawn_instance_on_server_recv (void * context)
   thread_state_flavor_t state_flavor = GUM_DARWIN_THREAD_STATE_FLAVOR;
   mach_msg_type_number_t state_count = GUM_DARWIN_THREAD_STATE_COUNT;
   GumDarwinUnifiedThreadState state;
+#if __has_feature (ptrauth_calls)
+  gboolean pc_may_need_fixup_due_to_ptrauth_failure;
+#endif
   guint i, current_bp_index;
   FridaBreakpoint * breakpoint = NULL;
   gboolean carry_on, pc_changed;
@@ -2911,7 +2969,6 @@ frida_spawn_instance_on_server_recv (void * context)
 #if __has_feature (ptrauth_calls)
   {
     const GumAddress ret_gadget = frida_spawn_instance_get_ret_gadget_address (self);
-    gboolean pc_may_need_fixup_due_to_ptrauth_failure;
 
     pc_may_need_fixup_due_to_ptrauth_failure = gum_strip_code_address (GUM_ADDRESS (state.ts_64.__opaque_pc)) == ret_gadget;
     if (pc_may_need_fixup_due_to_ptrauth_failure)
@@ -2934,7 +2991,16 @@ frida_spawn_instance_on_server_recv (void * context)
 #endif
 
   if (request->exception != EXC_BREAKPOINT)
-    goto unexpected_exception;
+  {
+#if __has_feature (ptrauth_calls)
+    if (!pc_may_need_fixup_due_to_ptrauth_failure)
+#endif
+    {
+      if (request->exception == EXC_CRASH)
+        goto unexpected_exception;
+      goto forward_to_system;
+    }
+  }
 
   if (self->single_stepping >= 0)
   {
@@ -3070,7 +3136,7 @@ unexpected_exception:
       g_string_append (message, " ]");
     }
 
-    if (gum_darwin_module_is_address_in_text_section (self->dyld, pc))
+    if (gum_macho_module_is_address_in_text_section (self->dyld, pc))
     {
       g_string_append_printf (message, " at dyld!0x%zx", (size_t) (pc - self->dyld->base_address));
     }
@@ -3090,6 +3156,27 @@ unexpected_exception:
 
     return;
   }
+forward_to_system:
+  {
+    __Reply__exception_raise_t response;
+    mach_msg_header_t * header;
+
+    bzero (&response, sizeof (response));
+    header = &response.Head;
+    header->msgh_bits = MACH_MSGH_BITS (MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+    header->msgh_size = sizeof (response);
+    header->msgh_remote_port = request->Head.msgh_remote_port;
+    header->msgh_local_port = MACH_PORT_NULL;
+    header->msgh_reserved = 0;
+    header->msgh_id = request->Head.msgh_id + 100;
+    response.NDR = NDR_record;
+    response.RetCode = KERN_FAILURE;
+    kr = mach_msg_send (header);
+    if (kr == KERN_SUCCESS)
+      request->Head.msgh_remote_port = MACH_PORT_NULL;
+
+    return;
+  }
 }
 
 static gboolean
@@ -3104,7 +3191,11 @@ frida_spawn_instance_handle_breakpoint (FridaSpawnInstance * self, FridaBreakpoi
 
   if (self->breakpoint_phase == FRIDA_BREAKPOINT_DETECT_FLAVOR)
   {
-    if (self->dyld_flavor == FRIDA_DYLD_V4_PLUS)
+    if (pc == self->sim_notify_address)
+    {
+      self->breakpoint_phase = FRIDA_BREAKPOINT_LIBSYSTEM_INITIALIZED;
+    }
+    else if (self->dyld_flavor == FRIDA_DYLD_V4_PLUS)
     {
       if (pc == self->modern_entry_address)
       {
@@ -3284,7 +3375,7 @@ next_phase:
       return TRUE;
 
     case FRIDA_BREAKPOINT_DLOPEN_BOOTSTRAPPER:
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
       if (self->bootstrapper_name != 0)
       {
         frida_spawn_instance_set_libc_initialized (self);
@@ -3380,7 +3471,7 @@ frida_spawn_instance_handle_dyld_restart (FridaSpawnInstance * self)
   gboolean handled = FALSE;
   GumAddress * info_ptr;
   struct dyld_all_image_infos * info = NULL;
-  GumDarwinModule * dyld = NULL;
+  GumMachoModule * dyld = NULL;
   gssize delta;
 
   info_ptr = (GumAddress *) gum_darwin_read (self->task, self->info_ptr_address, sizeof (GumAddress), NULL);
@@ -3391,8 +3482,8 @@ frida_spawn_instance_handle_dyld_restart (FridaSpawnInstance * self)
   if (info == NULL)
     goto beach;
 
-  dyld = gum_darwin_module_new_from_memory ("/usr/lib/dyld", self->task, GUM_ADDRESS (info->dyldImageLoadAddress),
-      GUM_DARWIN_MODULE_FLAGS_NONE, NULL);
+  dyld = gum_macho_module_new_from_memory ("/usr/lib/dyld", self->task, GUM_ADDRESS (info->dyldImageLoadAddress),
+      GUM_MACHO_MODULE_FLAGS_NONE, NULL);
   if (dyld == NULL)
     goto beach;
 
@@ -3577,7 +3668,7 @@ frida_spawn_instance_create_dyld_data (FridaSpawnInstance * self)
   if (!gum_darwin_query_ptrauth_support (self->task, &ptrauth_support))
     return KERN_FAILURE;
 
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
   gum_darwin_enumerate_modules (self->task, frida_pick_ios_tvos_bootstrapper, &data);
 #endif
 
@@ -3655,7 +3746,7 @@ frida_spawn_instance_destroy_dyld_data (FridaSpawnInstance * self)
   self->dyld_data = 0;
 }
 
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
 
 static gboolean
 frida_pick_ios_tvos_bootstrapper (GumModule * module, gpointer user_data)
@@ -3842,15 +3933,15 @@ static gboolean
 frida_find_cf_initialize (GumModule * module, gpointer user_data)
 {
   FridaSpawnInstance * self = user_data;
-  GumDarwinModule * core_foundation;
+  GumMachoModule * core_foundation;
 
   if (strcmp (gum_module_get_path (module), CORE_FOUNDATION) != 0)
     return TRUE;
 
-  core_foundation = gum_darwin_module_new_from_memory (CORE_FOUNDATION, self->task, gum_module_get_range (module)->base_address,
-      GUM_DARWIN_MODULE_FLAGS_NONE, NULL);
+  core_foundation = gum_macho_module_new_from_memory (CORE_FOUNDATION, self->task, gum_module_get_range (module)->base_address,
+      GUM_MACHO_MODULE_FLAGS_NONE, NULL);
 
-  self->cf_initialize_address = gum_darwin_module_resolve_symbol_address (core_foundation, "___CFInitialize");
+  self->cf_initialize_address = gum_macho_module_resolve_symbol_address (core_foundation, "___CFInitialize");
 
   if (self->cf_initialize_address != 0 && self->cpu_type == GUM_CPU_ARM)
     self->cf_initialize_address |= 1;
@@ -4065,44 +4156,6 @@ frida_spawn_instance_overwrite_arm64_instruction (FridaSpawnInstance * self, Gum
   return original_instruction;
 }
 
-static void
-frida_make_pty (int fds[2])
-{
-  gboolean pipe_opened;
-  int i;
-
-  pipe_opened = openpty (&fds[0], &fds[1], NULL, NULL, NULL) != -1;
-  g_assert (pipe_opened);
-
-  for (i = 0; i != 2; i++)
-  {
-    const int fd = fds[i];
-    int res;
-
-    res = fcntl (fd, F_SETFD, fcntl (fd, F_GETFD) | FD_CLOEXEC);
-    g_assert (res == 0);
-
-    res = fcntl (fd, F_SETNOSIGPIPE, TRUE);
-    g_assert (res == 0);
-  }
-
-  frida_configure_terminal_attributes (fds[0]);
-}
-
-static void
-frida_configure_terminal_attributes (gint fd)
-{
-  struct termios tios;
-
-  tcgetattr (fd, &tios);
-
-  tios.c_oflag &= ~ONLCR;
-  tios.c_cflag = (tios.c_cflag & CLOCAL) | CS8 | CREAD | HUPCL;
-  tios.c_lflag &= ~ECHO;
-
-  tcsetattr (fd, 0, &tios);
-}
-
 static FridaInjectInstance *
 frida_inject_instance_new (FridaDarwinHelperBackend * backend, guint id, guint pid)
 {
@@ -4245,7 +4298,8 @@ frida_inject_instance_task_did_not_exec (FridaInjectInstance * instance)
 
 static gboolean
 frida_agent_context_init (FridaAgentContext * self, const FridaAgentDetails * details, const FridaInjectPayloadLayout * layout,
-    mach_vm_address_t payload_base, mach_vm_size_t payload_size, GumDarwinModuleResolver * resolver, GumDarwinMapper * mapper, GError ** error)
+    mach_vm_address_t payload_base, mach_vm_address_t mapped_base, mach_vm_size_t mapped_size, GumDarwinModuleResolver * resolver,
+    GumMapper * mapper, GError ** error)
 {
   bzero (self, sizeof (FridaAgentContext));
 
@@ -4289,8 +4343,8 @@ frida_agent_context_init (FridaAgentContext * self, const FridaAgentDetails * de
   self->mapped_range = (mapper != NULL)
       ? payload_base + layout->data_offset + G_STRUCT_OFFSET (FridaAgentContext, mapped_range_storage)
       : 0;
-  self->mapped_range_storage.base_address = payload_base;
-  self->mapped_range_storage.size = payload_size;
+  self->mapped_range_storage.base_address = mapped_base;
+  self->mapped_range_storage.size = mapped_size;
 
   return TRUE;
 }
@@ -4307,12 +4361,12 @@ frida_agent_context_init (FridaAgentContext * self, const FridaAgentDetails * de
   self->field##_impl = gum_strip_code_address (gum_darwin_module_resolver_find_export_address (resolver, module, G_STRINGIFY (field)))
 
 static gboolean
-frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleResolver * resolver, GumDarwinMapper * mapper, GError ** error)
+frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleResolver * resolver, GumMapper * mapper, GError ** error)
 {
   gboolean success = FALSE;
-  GumDarwinModule * module;
+  GumMachoModule * module;
 
-  module = gum_darwin_module_resolver_find_module_by_name (resolver, "/usr/lib/system/libsystem_kernel.dylib");
+  module = gum_darwin_module_resolver_find_macho_module_by_name (resolver, "/usr/lib/system/libsystem_kernel.dylib");
   if (module == NULL)
     goto no_libc;
   FRIDA_AGENT_CONTEXT_RESOLVE (mach_task_self);
@@ -4324,7 +4378,7 @@ frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleRes
   g_object_unref (module);
   module = NULL;
 
-  module = gum_darwin_module_resolver_find_module_by_name (resolver, "/usr/lib/system/libsystem_pthread.dylib");
+  module = gum_darwin_module_resolver_find_macho_module_by_name (resolver, "/usr/lib/system/libsystem_pthread.dylib");
   if (module == NULL)
     goto no_libc;
   FRIDA_AGENT_CONTEXT_TRY_RESOLVE (pthread_create_from_mach_thread);
@@ -4340,7 +4394,7 @@ frida_agent_context_init_functions (FridaAgentContext * self, GumDarwinModuleRes
 
   if (mapper == NULL)
   {
-    module = gum_darwin_module_resolver_find_module_by_name (resolver, "/usr/lib/system/libdyld.dylib");
+    module = gum_darwin_module_resolver_find_macho_module_by_name (resolver, "/usr/lib/system/libdyld.dylib");
     if (module == NULL)
       goto no_libc;
     FRIDA_AGENT_CONTEXT_RESOLVE (dlopen);
@@ -4384,7 +4438,7 @@ static void frida_agent_context_emit_pthread_stub_body (FridaAgentContext * self
 
 static void
 frida_agent_context_emit_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
 
@@ -4401,7 +4455,7 @@ frida_agent_context_emit_mach_stub_code (FridaAgentContext * self, guint8 * code
 
 static void
 frida_agent_context_emit_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
   guint locals_size;
@@ -4546,14 +4600,14 @@ frida_agent_context_emit_pthread_stub_body (FridaAgentContext * self, FridaAgent
     gum_x86_writer_put_test_reg_reg (&ctx->cw, GUM_X86_EAX, GUM_X86_EAX);
     gum_x86_writer_put_jcc_short_label (&ctx->cw, X86_INS_JNE, skip_construction, GUM_NO_HINT);
 
-    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_darwin_mapper_constructor (ctx->mapper));
+    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_mapper_constructor (ctx->mapper));
     gum_x86_writer_put_call_reg_with_aligned_arguments (&ctx->cw, GUM_CALL_CAPI, GUM_X86_XAX, 0);
     gum_x86_writer_put_mov_reg_u32 (&ctx->cw, GUM_X86_EAX, TRUE);
     EMIT_STORE (constructed, EAX);
 
     gum_x86_writer_put_label (&ctx->cw, skip_construction);
 
-    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_darwin_mapper_resolve (ctx->mapper, self->entrypoint_name_storage));
+    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_mapper_resolve (ctx->mapper, self->entrypoint_name_storage));
     EMIT_LOAD (XDI, entrypoint_data);
     EMIT_LOAD_ADDRESS_OF (XSI, unload_policy);
     EMIT_LEA (XDX, XBP, injector_state_offset);
@@ -4601,7 +4655,7 @@ frida_agent_context_emit_pthread_stub_body (FridaAgentContext * self, FridaAgent
 
   if (ctx->mapper != NULL)
   {
-    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_darwin_mapper_destructor (ctx->mapper));
+    gum_x86_writer_put_mov_reg_address (&ctx->cw, GUM_X86_XAX, gum_mapper_destructor (ctx->mapper));
     gum_x86_writer_put_call_reg_with_aligned_arguments (&ctx->cw, GUM_CALL_CAPI, GUM_X86_XAX, 0);
   }
   else
@@ -4634,24 +4688,24 @@ frida_agent_context_emit_pthread_stub_body (FridaAgentContext * self, FridaAgent
  */
 
 static void frida_agent_context_emit_arm_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 static void frida_agent_context_emit_arm_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 static void frida_agent_context_emit_arm_mach_stub_body (FridaAgentContext * self, FridaAgentEmitContext * ctx);
 static void frida_agent_context_emit_arm_pthread_stub_body (FridaAgentContext * self, FridaAgentEmitContext * ctx);
 static void frida_agent_context_emit_arm_load_reg_with_ctx_value (arm_reg reg, guint field_offset, GumThumbWriter * tw);
 static void frida_agent_context_emit_arm_store_reg_in_ctx_value (guint field_offset, arm_reg reg, GumThumbWriter * tw);
 
 static void frida_agent_context_emit_arm64_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 static void frida_agent_context_emit_arm64_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper);
+    GumMapper * mapper);
 static void frida_agent_context_emit_arm64_mach_stub_body (FridaAgentContext * self, FridaAgentEmitContext * ctx);
 static void frida_agent_context_emit_arm64_pthread_stub_body (FridaAgentContext * self, FridaAgentEmitContext * ctx);
 
 static void
 frida_agent_context_emit_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   if (resolver->cpu_type == GUM_CPU_ARM)
     frida_agent_context_emit_arm_mach_stub_code (self, code, resolver, mapper);
@@ -4661,7 +4715,7 @@ frida_agent_context_emit_mach_stub_code (FridaAgentContext * self, guint8 * code
 
 static void
 frida_agent_context_emit_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   if (resolver->cpu_type == GUM_CPU_ARM)
     frida_agent_context_emit_arm_pthread_stub_code (self, code, resolver, mapper);
@@ -4676,7 +4730,7 @@ frida_agent_context_emit_pthread_stub_code (FridaAgentContext * self, guint8 * c
 
 static void
 frida_agent_context_emit_arm_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
 
@@ -4691,7 +4745,7 @@ frida_agent_context_emit_arm_mach_stub_code (FridaAgentContext * self, guint8 * 
 
 static void
 frida_agent_context_emit_arm_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
 
@@ -4802,7 +4856,7 @@ frida_agent_context_emit_arm_pthread_stub_body (FridaAgentContext * self, FridaA
     EMIT_ARM_LOAD (R0, constructed);
     gum_thumb_writer_put_cbnz_reg_label (&ctx->tw, ARM_REG_R0, skip_construction);
 
-    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_darwin_mapper_constructor (ctx->mapper));
+    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_mapper_constructor (ctx->mapper));
     EMIT_ARM_CALL (R4);
     gum_thumb_writer_put_mov_reg_u8 (&ctx->tw, ARM_REG_R0, TRUE);
     EMIT_ARM_STORE (constructed, R0);
@@ -4812,7 +4866,7 @@ frida_agent_context_emit_arm_pthread_stub_body (FridaAgentContext * self, FridaA
     EMIT_ARM_LOAD (R0, entrypoint_data);
     EMIT_ARM_LOAD_ADDRESS_OF (R1, unload_policy);
     EMIT_ARM_MOVE (R2, SP);
-    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_darwin_mapper_resolve (ctx->mapper, self->entrypoint_name_storage));
+    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_mapper_resolve (ctx->mapper, self->entrypoint_name_storage));
     EMIT_ARM_CALL (R4);
   }
   else
@@ -4849,7 +4903,7 @@ frida_agent_context_emit_arm_pthread_stub_body (FridaAgentContext * self, FridaA
 
   if (ctx->mapper != NULL)
   {
-    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_darwin_mapper_destructor (ctx->mapper));
+    gum_thumb_writer_put_ldr_reg_address (&ctx->tw, ARM_REG_R4, gum_mapper_destructor (ctx->mapper));
     EMIT_ARM_CALL (R4);
   }
   else
@@ -4903,7 +4957,7 @@ frida_agent_context_emit_arm_store_reg_in_ctx_value (guint field_offset, arm_reg
 
 static void
 frida_agent_context_emit_arm64_mach_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
 
@@ -4928,7 +4982,7 @@ frida_agent_context_emit_arm64_mach_stub_code (FridaAgentContext * self, guint8 
 
 static void
 frida_agent_context_emit_arm64_pthread_stub_code (FridaAgentContext * self, guint8 * code, GumDarwinModuleResolver * resolver,
-    GumDarwinMapper * mapper)
+    GumMapper * mapper)
 {
   FridaAgentEmitContext ctx;
 
@@ -5052,7 +5106,7 @@ frida_agent_context_emit_arm64_pthread_stub_body (FridaAgentContext * self, Frid
     gum_arm64_writer_put_cbnz_reg_label (&ctx->aw, ARM64_REG_W0, skip_construction);
 
     gum_arm64_writer_put_ldr_reg_address (&ctx->aw, ARM64_REG_X8,
-        gum_strip_code_address (gum_darwin_mapper_constructor (ctx->mapper)));
+        gum_strip_code_address (gum_mapper_constructor (ctx->mapper)));
     EMIT_ARM64_CALL (X8);
     gum_arm64_writer_put_ldr_reg_u64 (&ctx->aw, ARM64_REG_X1, TRUE);
     EMIT_ARM64_STORE (constructed, W1);
@@ -5063,7 +5117,7 @@ frida_agent_context_emit_arm64_pthread_stub_body (FridaAgentContext * self, Frid
     EMIT_ARM64_LOAD_ADDRESS_OF (X1, unload_policy);
     EMIT_ARM64_MOVE (X2, SP);
     gum_arm64_writer_put_ldr_reg_address (&ctx->aw, ARM64_REG_X8,
-        gum_strip_code_address (gum_darwin_mapper_resolve (ctx->mapper, self->entrypoint_name_storage)));
+        gum_strip_code_address (gum_mapper_resolve (ctx->mapper, self->entrypoint_name_storage)));
     EMIT_ARM64_CALL (X8);
   }
   else
@@ -5102,7 +5156,7 @@ frida_agent_context_emit_arm64_pthread_stub_body (FridaAgentContext * self, Frid
   if (ctx->mapper != NULL)
   {
     gum_arm64_writer_put_ldr_reg_address (&ctx->aw, ARM64_REG_X8,
-        gum_strip_code_address (gum_darwin_mapper_destructor (ctx->mapper)));
+        gum_strip_code_address (gum_mapper_destructor (ctx->mapper)));
     EMIT_ARM64_CALL (X8);
   }
   else
@@ -5449,7 +5503,7 @@ frida_set_hardware_single_step (gpointer debug_state, GumDarwinUnifiedThreadStat
 static gboolean
 frida_is_hardware_breakpoint_support_working (void)
 {
-#if defined (HAVE_IOS) || defined (HAVE_TVOS)
+#if defined (HAVE_IOS) || defined (HAVE_TVOS) || defined (HAVE_XROS)
   static gsize cached_result = 0;
 
   if (g_once_init_enter (&cached_result))
@@ -5481,6 +5535,19 @@ frida_is_hardware_breakpoint_support_working (void)
 #else
   return TRUE;
 #endif
+}
+
+static gboolean
+frida_find_restart_with_dyld_in_cache (const GumMachoSymbolDetails * details, gpointer user_data)
+{
+  if (strstr (details->name, "restartWithDyldInCache") != NULL)
+  {
+    GumAddress * restart_with_dyld_in_cache = user_data;
+    *restart_with_dyld_in_cache = details->address;
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 static GumAddress
@@ -5562,7 +5629,7 @@ frida_find_run_initializers_call (mach_port_t task, GumCpuType cpu_type, GumAddr
 }
 
 static GHashTable *
-frida_find_modinit_strcmp_checks (mach_port_t task, GumDarwinModule * dyld)
+frida_find_modinit_strcmp_checks (mach_port_t task, GumMachoModule * dyld)
 {
   GHashTable * checks;
   GumAddress modinit_start, modinit_end, dyld_strcmp;
@@ -5574,9 +5641,9 @@ frida_find_modinit_strcmp_checks (mach_port_t task, GumDarwinModule * dyld)
   cs_insn * insn;
   const uint8_t * code;
 
-  modinit_start = gum_darwin_module_resolve_symbol_address (dyld, "__ZN16ImageLoaderMachO18doModInitFunctionsERKN11ImageLoader11LinkContextE");
-  modinit_end = gum_darwin_module_resolve_symbol_address (dyld, "__ZN16ImageLoaderMachO16doGetDOFSectionsERKN11ImageLoader11LinkContextERNSt3__16vectorINS0_7DOFInfoENS4_9allocatorIS6_EEEE");
-  dyld_strcmp = gum_darwin_module_resolve_symbol_address (dyld, "_strcmp");
+  modinit_start = gum_macho_module_resolve_symbol_address (dyld, "__ZN16ImageLoaderMachO18doModInitFunctionsERKN11ImageLoader11LinkContextE");
+  modinit_end = gum_macho_module_resolve_symbol_address (dyld, "__ZN16ImageLoaderMachO16doGetDOFSectionsERKN11ImageLoader11LinkContextERNSt3__16vectorINS0_7DOFInfoENS4_9allocatorIS6_EEEE");
+  dyld_strcmp = gum_macho_module_resolve_symbol_address (dyld, "_strcmp");
   if (modinit_start == 0 || modinit_end == 0 || modinit_end <= modinit_start || dyld_strcmp == 0)
     return NULL;
   address = modinit_start & ~G_GUINT64_CONSTANT (1);

@@ -1,3 +1,5 @@
+using Efni;
+
 [CCode (gir_namespace = "Frida", gir_version = "1.0")]
 namespace Frida {
 	public extern void init ();
@@ -11,8 +13,17 @@ namespace Frida {
 	public extern void version (out uint major, out uint minor, out uint micro, out uint nano);
 	public extern unowned string version_string ();
 
+	/**
+	 * Selects which main-loop runtime Frida integrates with.
+	 */
 	public enum Runtime {
+		/**
+		 * Use GLib's own main loop.
+		 */
 		GLIB,
+		/**
+		 * Integrate with a foreign runtime that hosts GLib.
+		 */
 		OTHER;
 
 		public static Runtime from_nick (string nick) throws Error {
@@ -24,11 +35,38 @@ namespace Frida {
 		}
 	}
 
-	public sealed class DeviceManager : Object {
+	/**
+	 * Enumerates and keeps track of the devices available to Frida, and is the
+	 * usual entry point of the API.
+	 *
+	 * Create one, then obtain a {@link Device} — for example the local system
+	 * via {@link DeviceManager.get_device_by_type} with
+	 * {@link DeviceType.LOCAL}, or a USB-connected device.
+	 */
+	public sealed class DeviceManager : Object, HostSessionHub {
+		/**
+		 * Emitted when a device is added, such as when a phone is plugged in.
+		 *
+		 * @param device the device that appeared
+		 */
 		public signal void added (Device device);
+		/**
+		 * Emitted when a device is removed, such as when a phone is unplugged.
+		 *
+		 * @param device the device that went away
+		 */
 		public signal void removed (Device device);
+		/**
+		 * Emitted when the set of available devices changes.
+		 */
 		public signal void changed ();
 
+		/**
+		 * Predicate deciding whether a device matches.
+		 *
+		 * @param device the device to test
+		 * @return true if @device matches
+		 */
 		public delegate bool Predicate (Device device);
 
 		private Promise<bool>? start_request;
@@ -38,20 +76,41 @@ namespace Frida {
 		private Gee.ArrayList<Device> devices = new Gee.ArrayList<Device> ();
 		private Gee.ArrayList<DeviceObserverEntry> on_device_added = new Gee.ArrayList<DeviceObserverEntry> ();
 
+#if HAVE_BAREBONE_BACKEND
+		private uint next_barebone_device_serial = 1;
+#endif
+
 		private Cancellable io_cancellable = new Cancellable ();
 
+		private const string BAREBONE_DEVICE_ID_PREFIX = "barebone@";
+
+		/**
+		 * Creates a new device manager with all backends enabled.
+		 */
 		public DeviceManager () {
 			service = new HostSessionService.with_default_backends ();
 		}
 
+		/**
+		 * Creates a device manager with only the non-local backends enabled, so
+		 * the local system is not exposed as a device.
+		 */
 		public DeviceManager.with_nonlocal_backends_only () {
 			service = new HostSessionService.with_nonlocal_backends_only ();
 		}
 
+		/**
+		 * Creates a device manager with only the socket backend enabled, for
+		 * connecting to remote devices over the network.
+		 */
 		public DeviceManager.with_socket_backend_only () {
 			service = new HostSessionService.with_socket_backend_only ();
 		}
 
+		/**
+		 * Closes the device manager, releasing all resources. The instance must
+		 * not be used afterwards.
+		 */
 		public async void close (Cancellable? cancellable = null) throws IOError {
 			yield stop_service (cancellable);
 		}
@@ -70,6 +129,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Gets the device with the given ID, throwing if it cannot be found.
+		 *
+		 * @param id the device identifier
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the matching device
+		 */
 		public async Device get_device_by_id (string id, int timeout = 0, Cancellable? cancellable = null) throws Error, IOError {
 			return check_device (yield find_device_by_id (id, timeout, cancellable));
 		}
@@ -78,6 +144,13 @@ namespace Frida {
 			return check_device (find_device_by_id_sync (id, timeout, cancellable));
 		}
 
+		/**
+		 * Gets the first device of the given type, throwing if none is found.
+		 *
+		 * @param type the kind of device to look for
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the matching device
+		 */
 		public async Device get_device_by_type (DeviceType type, int timeout = 0, Cancellable? cancellable = null)
 				throws Error, IOError {
 			return check_device (yield find_device_by_type (type, timeout, cancellable));
@@ -88,6 +161,14 @@ namespace Frida {
 			return check_device (find_device_by_type_sync (type, timeout, cancellable));
 		}
 
+		/**
+		 * Gets the first device accepted by @predicate, throwing if none is
+		 * found.
+		 *
+		 * @param predicate function deciding whether a device matches
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the matching device
+		 */
 		public async Device get_device (Predicate predicate, int timeout = 0, Cancellable? cancellable = null)
 				throws Error, IOError {
 			return check_device (yield find_device (predicate, timeout, cancellable));
@@ -104,6 +185,13 @@ namespace Frida {
 			return device;
 		}
 
+		/**
+		 * Finds the device with the given ID.
+		 *
+		 * @param id the device identifier
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the device, or null if not found
+		 */
 		public async Device? find_device_by_id (string id, int timeout = 0, Cancellable? cancellable = null) throws Error, IOError {
 			return yield find_device ((device) => { return device.id == id; }, timeout, cancellable);
 		}
@@ -112,6 +200,13 @@ namespace Frida {
 			return find_device_sync ((device) => { return device.id == id; }, timeout, cancellable);
 		}
 
+		/**
+		 * Finds the first device of the given type.
+		 *
+		 * @param type the kind of device to look for
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the device, or null if not found
+		 */
 		public async Device? find_device_by_type (DeviceType type, int timeout = 0, Cancellable? cancellable = null)
 				throws Error, IOError {
 			return yield find_device ((device) => { return device.dtype == type; }, timeout, cancellable);
@@ -122,6 +217,13 @@ namespace Frida {
 			return find_device_sync ((device) => { return device.dtype == type; }, timeout, cancellable);
 		}
 
+		/**
+		 * Finds the first device accepted by @predicate.
+		 *
+		 * @param predicate function deciding whether a device matches
+		 * @param timeout milliseconds to wait for a match, or 0 to not wait
+		 * @return the device, or null if not found
+		 */
 		public async Device? find_device (Predicate predicate, int timeout = 0, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -198,6 +300,11 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enumerates the currently available devices.
+		 *
+		 * @return the available devices
+		 */
 		public async DeviceList enumerate_devices (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -216,6 +323,14 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Adds a device reachable over the network at the given address.
+		 *
+		 * @param address the host and optional port to connect to
+		 * @param options connection options, such as TLS and authentication, or
+		 *   null
+		 * @return the newly added device
+		 */
 		public async Device add_remote_device (string address, RemoteDeviceOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 #if HAVE_SOCKET_BACKEND
@@ -283,6 +398,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Removes a remote device previously added with
+		 * {@link DeviceManager.add_remote_device}.
+		 *
+		 * @param address the address the device was added with
+		 */
 		public async void remove_remote_device (string address, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -313,6 +434,97 @@ namespace Frida {
 
 			protected override async void perform_operation () throws Error, IOError {
 				yield parent.remove_remote_device (address, cancellable);
+			}
+		}
+
+		/**
+		 * Adds a device backed by the Barebone backend, which talks to a target
+		 * that has no operating system of its own, or one that Frida reaches
+		 * through a debugger stub or an injected agent.
+		 *
+		 * @param config how to reach the target, and how to allocate memory in it
+		 * @param options how the device presents itself
+		 * @return the newly added device
+		 */
+		public async Device add_barebone_device (BareboneConfig config, BareboneDeviceOptions? options = null,
+				Cancellable? cancellable = null) throws Error, IOError {
+#if HAVE_BAREBONE_BACKEND
+			check_open ();
+			yield ensure_service (cancellable);
+
+			string id = options?.id ?? (BAREBONE_DEVICE_ID_PREFIX + (next_barebone_device_serial++).to_string ());
+
+			foreach (var existing in devices) {
+				if (existing.id == id)
+					throw new Error.INVALID_ARGUMENT ("Device \"%s\" already exists", id);
+			}
+
+			var raw_options = new HostSessionOptions ();
+			raw_options.map["config"] = config;
+
+			var provider = new BareboneHostSessionProvider ();
+			var device = new Device (this, provider, id, options?.name, raw_options, options?.icon);
+			devices.add (device);
+			added (device);
+			changed ();
+
+			return device;
+#else
+			throw new Error.NOT_SUPPORTED ("Barebone backend not available");
+#endif
+		}
+
+		public Device add_barebone_device_sync (BareboneConfig config, BareboneDeviceOptions? options = null,
+				Cancellable? cancellable = null) throws Error, IOError {
+			var task = create<AddBareboneDeviceTask> ();
+			task.config = config;
+			task.options = options;
+			return task.execute (cancellable);
+		}
+
+		private class AddBareboneDeviceTask : ManagerTask<Device> {
+			public BareboneConfig config;
+			public BareboneDeviceOptions? options;
+
+			protected override async Device perform_operation () throws Error, IOError {
+				return yield parent.add_barebone_device (config, options, cancellable);
+			}
+		}
+
+		/**
+		 * Removes a Barebone device previously added with
+		 * {@link DeviceManager.add_barebone_device}.
+		 *
+		 * @param device the device that was added
+		 */
+		public async void remove_barebone_device (Device device, Cancellable? cancellable = null) throws Error, IOError {
+#if HAVE_BAREBONE_BACKEND
+			check_open ();
+
+			yield ensure_service (cancellable);
+
+			if (!(device.provider is BareboneHostSessionProvider) || !devices.contains (device))
+				throw new Error.INVALID_ARGUMENT ("Device not found");
+
+			yield device._do_close (APPLICATION_REQUESTED, true, cancellable);
+			removed (device);
+			changed ();
+#else
+			throw new Error.NOT_SUPPORTED ("Barebone backend not available");
+#endif
+		}
+
+		public void remove_barebone_device_sync (Device device, Cancellable? cancellable = null) throws Error, IOError {
+			var task = create<RemoveBareboneDeviceTask> ();
+			task.device = device;
+			task.execute (cancellable);
+		}
+
+		private class RemoveBareboneDeviceTask : ManagerTask<void> {
+			public Device device;
+
+			protected override async void perform_operation () throws Error, IOError {
+				yield parent.remove_barebone_device (device, cancellable);
 			}
 		}
 
@@ -394,6 +606,12 @@ namespace Frida {
 				changed ();
 		}
 
+		private async HostSessionEntry resolve_host_session (string id, Cancellable? cancellable) throws Error, IOError {
+			var device = yield get_device_by_id (id, 0, cancellable);
+			var session = yield device.get_host_session (cancellable);
+			return new HostSessionEntry (device.provider, session);
+		}
+
 		private void check_open () throws Error {
 			if (stop_request != null)
 				throw new Error.INVALID_OPERATION ("Device manager is closed");
@@ -462,6 +680,9 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * An immutable list of {@link Device} objects.
+	 */
 	public sealed class DeviceList : Object {
 		private Gee.List<Device> items;
 
@@ -469,25 +690,108 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of devices in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the device at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the device
+		 */
 		public new Device get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Represents a device that Frida can interact with, such as the local
+	 * system, a USB-connected phone, or a remote frida-server.
+	 *
+	 * Obtain one through a {@link DeviceManager}, then use it to spawn or attach
+	 * to processes.
+	 */
 	public sealed class Device : Object {
+		/**
+		 * Emitted when spawn gating is disabled, either by request or because the host
+		 * cancelled it, e.g. a caught process was left unresumed long enough to risk
+		 * stalling process creation.
+		 *
+		 * @param reason why gating was disabled
+		 */
+		public signal void spawn_gating_disabled (SpawnGatingDisabledReason reason);
+		/**
+		 * Emitted when a process is spawned while spawn gating is enabled.
+		 *
+		 * @param spawn details of the pending spawn
+		 */
 		public signal void spawn_added (Spawn spawn);
+		/**
+		 * Emitted when a pending spawn is resumed or killed.
+		 *
+		 * @param spawn the spawn that is no longer pending
+		 */
 		public signal void spawn_removed (Spawn spawn);
+		/**
+		 * Emitted when a new child is observed while child gating is enabled.
+		 *
+		 * @param child details of the child process
+		 */
 		public signal void child_added (Child child);
+		/**
+		 * Emitted when a previously added child is resumed or has gone away.
+		 *
+		 * @param child the child that is no longer pending
+		 */
 		public signal void child_removed (Child child);
+		/**
+		 * Emitted when a process crashes.
+		 *
+		 * @param crash details of the crash
+		 */
 		public signal void process_crashed (Crash crash);
+		/**
+		 * Emitted when a spawned process writes to its standard output or error.
+		 *
+		 * @param pid the process ID
+		 * @param fd the file descriptor written to (1 for stdout, 2 for stderr)
+		 * @param data the bytes written, or an empty buffer on EOF
+		 */
 		public signal void output (uint pid, int fd, Bytes data);
+		/**
+		 * Emitted when an injected library has been unloaded.
+		 *
+		 * @param id the injection ID returned when the library was injected
+		 */
 		public signal void uninjected (uint id);
+		/**
+		 * Emitted while a connection to the device is being established, each
+		 * time it reaches a new stage. The connection is made by the first call
+		 * that needs one, so this may be emitted from any method that reaches
+		 * the device.
+		 *
+		 * @param status what the connection is busy with, phrased for the user
+		 * @param progress how far along the connection is, from 0.0 to 1.0
+		 */
+		public signal void connecting (string status, double progress);
+		/**
+		 * Emitted when a connection to the device has been established.
+		 */
+		public signal void connected ();
+		/**
+		 * Emitted when the connection to the device is lost.
+		 */
 		public signal void lost ();
 
+		/**
+		 * The device's stable identifier.
+		 */
 		public string id {
 			get {
 				if (_id != null)
@@ -496,6 +800,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * The device's human-readable name.
+		 */
 		public string name {
 			get {
 				if (_name != null)
@@ -504,11 +811,18 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * An icon representing the device, serialized as a variant, or null if
+		 * none is available.
+		 */
 		public Variant? icon {
 			get;
 			construct;
 		}
 
+		/**
+		 * The kind of device: local, remote, or USB.
+		 */
 		public DeviceType dtype {
 			get {
 				switch (provider.kind) {
@@ -524,6 +838,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * The device's message bus, for exchanging messages with the device.
+		 */
 		public Bus bus {
 			get {
 				return _bus;
@@ -550,8 +867,8 @@ namespace Frida {
 		public delegate bool ProcessPredicate (Process process);
 
 		internal Device (DeviceManager? mgr, HostSessionProvider prov, string? id = null, string? name = null,
-				HostSessionOptions? options = null) {
-			Object (icon: prov.icon);
+				HostSessionOptions? options = null, Variant? icon = null) {
+			Object (icon: icon ?? prov.icon);
 
 			_id = id;
 			_name = name;
@@ -571,10 +888,61 @@ namespace Frida {
 			provider.agent_session_detached.connect (on_agent_session_detached);
 		}
 
+		/**
+		 * Checks whether the connection to the device has been lost.
+		 *
+		 * @return true if the device is no longer reachable
+		 */
 		public bool is_lost () {
 			return close_request != null;
 		}
 
+		/**
+		 * Overrides a device-level option.
+		 *
+		 * @param name the option name
+		 * @param val the value to set
+		 */
+		public void override_option (string name, Variant val) throws Error {
+			Value v;
+			switch (val.classify ()) {
+				case BOOLEAN:
+					v = Value (typeof (bool));
+					v.set_boolean (val.get_boolean ());
+					break;
+				case INT64:
+					v = Value (typeof (int64));
+					v.set_int64 (val.get_int64 ());
+					break;
+				case UINT64:
+					v = Value (typeof (uint64));
+					v.set_uint64 (val.get_uint64 ());
+					break;
+				case DOUBLE:
+					v = Value (typeof (double));
+					v.set_double (val.get_double ());
+					break;
+				case STRING:
+					v = Value (typeof (string));
+					v.set_string (val.get_string ());
+					break;
+				default:
+					throw new Error.INVALID_ARGUMENT ("Unsupported option type");
+			}
+
+			lock (host_session_options) {
+				if (host_session_options == null)
+					host_session_options = new HostSessionOptions ();
+				host_session_options.map[name] = v;
+			}
+		}
+
+		/**
+		 * Queries a set of parameters describing the device and its operating
+		 * system.
+		 *
+		 * @return a table of system parameters keyed by name
+		 */
 		public async HashTable<string, Variant> query_system_parameters (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -597,6 +965,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Gets the application currently in the foreground, if any.
+		 *
+		 * @param options query options shaping the returned details, or null
+		 * @return the frontmost application, or null if none
+		 */
 		public async Application? get_frontmost_application (FrontmostQueryOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -632,6 +1006,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enumerates the applications installed on the device.
+		 *
+		 * @param options query options to scope and shape the results, or null
+		 * @return the matching applications
+		 */
 		public async ApplicationList enumerate_applications (ApplicationQueryOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -668,6 +1048,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Gets the process with the given PID, throwing if it cannot be found.
+		 *
+		 * @param pid the process ID
+		 * @param options matching options, such as a scope or timeout, or null
+		 * @return the matching process
+		 */
 		public async Process get_process_by_pid (uint pid, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			return check_process (yield find_process_by_pid (pid, options, cancellable));
@@ -678,6 +1065,13 @@ namespace Frida {
 			return check_process (find_process_by_pid_sync (pid, options, cancellable));
 		}
 
+		/**
+		 * Gets the process whose name matches, throwing if none is found.
+		 *
+		 * @param name the process name to match
+		 * @param options matching options, or null
+		 * @return the matching process
+		 */
 		public async Process get_process_by_name (string name, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			return check_process (yield find_process_by_name (name, options, cancellable));
@@ -688,6 +1082,14 @@ namespace Frida {
 			return check_process (find_process_by_name_sync (name, options, cancellable));
 		}
 
+		/**
+		 * Gets the first process accepted by @predicate, throwing if none is
+		 * found.
+		 *
+		 * @param predicate function deciding whether a process matches
+		 * @param options matching options, or null
+		 * @return the matching process
+		 */
 		public async Process get_process (ProcessPredicate predicate, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			return check_process (yield find_process (predicate, options, cancellable));
@@ -704,6 +1106,13 @@ namespace Frida {
 			return process;
 		}
 
+		/**
+		 * Finds the process with the given PID.
+		 *
+		 * @param pid the process ID
+		 * @param options matching options, or null
+		 * @return the process, or null if not found
+		 */
 		public async Process? find_process_by_pid (uint pid, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			return yield find_process ((process) => { return process.pid == pid; }, options, cancellable);
@@ -714,6 +1123,13 @@ namespace Frida {
 			return find_process_sync ((process) => { return process.pid == pid; }, options, cancellable);
 		}
 
+		/**
+		 * Finds a process whose name matches.
+		 *
+		 * @param name the process name to match
+		 * @param options matching options, or null
+		 * @return the matching process, or null if not found
+		 */
 		public async Process? find_process_by_name (string name, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			var folded_name = name.casefold ();
@@ -726,6 +1142,13 @@ namespace Frida {
 			return find_process_sync ((process) => { return process.name.casefold () == folded_name; }, options, cancellable);
 		}
 
+		/**
+		 * Finds the first process accepted by @predicate.
+		 *
+		 * @param predicate function deciding whether a process matches
+		 * @param options matching options, or null
+		 * @return the matching process, or null if not found
+		 */
 		public async Process? find_process (ProcessPredicate predicate, ProcessMatchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			Process? process = null;
@@ -815,6 +1238,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enumerates the processes running on the device.
+		 *
+		 * @param options query options to scope and shape the results, or null
+		 * @return the matching processes
+		 */
 		public async ProcessList enumerate_processes (ProcessQueryOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -851,28 +1280,55 @@ namespace Frida {
 			}
 		}
 
-		public async void enable_spawn_gating (Cancellable? cancellable = null) throws Error, IOError {
+		/**
+		 * Enables spawn gating, suspending every newly spawned process until it
+		 * is explicitly resumed.
+		 *
+		 * @param options optional settings, e.g. how much to gate
+		 */
+		public async void enable_spawn_gating (SpawnGatingOptions? options = null,
+				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
+
+			var scope = (options != null) ? options.scope : SpawnGatingScope.DEFAULT;
+			var raw_options = (options != null) ? options._serialize () : make_parameters_dict ();
 
 			var host_session = yield get_host_session (cancellable);
 
 			try {
-				yield host_session.enable_spawn_gating (cancellable);
+				yield host_session.enable_spawn_gating_with_options (raw_options, cancellable);
 			} catch (GLib.Error e) {
-				throw_dbus_error (e);
+				DBusError.strip_remote_error (e);
+				if (scope != DEFAULT || !(e is DBusError.UNKNOWN_METHOD))
+					throw_dbus_error (e);
+
+				// Older remote without the scoped call; fall back to the plain one (that's DEFAULT).
+				try {
+					yield host_session.enable_spawn_gating (cancellable);
+				} catch (GLib.Error legacy_error) {
+					throw_dbus_error (legacy_error);
+				}
 			}
 		}
 
-		public void enable_spawn_gating_sync (Cancellable? cancellable = null) throws Error, IOError {
-			create<EnableSpawnGatingTask> ().execute (cancellable);
+		public void enable_spawn_gating_sync (SpawnGatingOptions? options = null,
+				Cancellable? cancellable = null) throws Error, IOError {
+			var task = create<EnableSpawnGatingTask> ();
+			task.options = options;
+			task.execute (cancellable);
 		}
 
 		private class EnableSpawnGatingTask : DeviceTask<void> {
+			public SpawnGatingOptions? options;
+
 			protected override async void perform_operation () throws Error, IOError {
-				yield parent.enable_spawn_gating (cancellable);
+				yield parent.enable_spawn_gating (options, cancellable);
 			}
 		}
 
+		/**
+		 * Disables spawn gating.
+		 */
 		public async void disable_spawn_gating (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -895,6 +1351,11 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enumerates the spawns currently suspended by spawn gating.
+		 *
+		 * @return the pending spawns
+		 */
 		public async SpawnList enumerate_pending_spawn (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -923,6 +1384,11 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enumerates the children currently suspended by child gating.
+		 *
+		 * @return the pending children
+		 */
 		public async ChildList enumerate_pending_children (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -951,6 +1417,14 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Starts a new process in a suspended state, ready to be resumed once
+		 * instrumentation is in place.
+		 *
+		 * @param program path or identifier of the program to launch
+		 * @param options spawn options such as argv, env, and stdio, or null
+		 * @return the PID of the newly created process
+		 */
 		public async uint spawn (string program, SpawnOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -1013,6 +1487,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Writes data to the standard input of a spawned process.
+		 *
+		 * @param pid the process ID
+		 * @param data the bytes to write
+		 */
 		public async void input (uint pid, Bytes data, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1041,6 +1521,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Resumes a process that was spawned in a suspended state, or
+		 * suspended via spawn gating.
+		 *
+		 * @param pid the process ID to resume
+		 */
 		public async void resume (uint pid, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1067,6 +1553,11 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Terminates a process.
+		 *
+		 * @param pid the process ID to kill
+		 */
 		public async void kill (uint pid, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1095,6 +1586,15 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Attaches to a process, giving a {@link Session} through which scripts
+		 * can be created and run inside it.
+		 *
+		 * @param pid the process ID to attach to
+		 * @param options session options, such as the realm or persistence
+		 *   timeout, or null
+		 * @return the new session
+		 */
 		public async Session attach (uint pid, SessionOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -1156,6 +1656,15 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Injects a shared library from a file into a process.
+		 *
+		 * @param pid the process ID to inject into
+		 * @param path path to the library on the device
+		 * @param entrypoint name of the entrypoint function to call
+		 * @param data a string passed to the entrypoint
+		 * @return an injection ID, later matched by {@link Device.uninjected}
+		 */
 		public async uint inject_library_file (uint pid, string path, string entrypoint, string data,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -1192,6 +1701,15 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Injects a shared library from an in-memory blob into a process.
+		 *
+		 * @param pid the process ID to inject into
+		 * @param blob the library image
+		 * @param entrypoint name of the entrypoint function to call
+		 * @param data a string passed to the entrypoint
+		 * @return an injection ID, later matched by {@link Device.uninjected}
+		 */
 		public async uint inject_library_blob (uint pid, Bytes blob, string entrypoint, string data,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -1228,6 +1746,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Opens a raw communication channel to the given address on the device.
+		 *
+		 * @param address the address to connect to
+		 * @return a stream for reading from and writing to the channel
+		 */
 		public async IOStream open_channel (string address, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1257,6 +1781,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Opens a service identified by the given address.
+		 *
+		 * @param address the service address
+		 * @return the opened service
+		 */
 		public async Service open_service (string address, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1288,6 +1818,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Removes any persistent pairing record this host has with the device.
+		 */
 		public async void unpair (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -1326,11 +1859,17 @@ namespace Frida {
 			host_session_request = new Promise<HostSession> ();
 
 			try {
-				var session = yield provider.create (host_session_options, cancellable);
+				HostSessionOptions? opts;
+				lock (host_session_options)
+					opts = (host_session_options != null) ? host_session_options.copy () : null;
+
+				var session = yield provider.create (manager, opts, (status, progress) => connecting (status, progress), cancellable);
 				attach_host_session (session);
 
 				current_host_session = session;
 				host_session_request.resolve (session);
+
+				connected ();
 
 				return session;
 			} catch (GLib.Error e) {
@@ -1354,6 +1893,7 @@ namespace Frida {
 		}
 
 		private void attach_host_session (HostSession session) {
+			session.spawn_gating_disabled.connect (on_spawn_gating_disabled);
 			session.spawn_added.connect (on_spawn_added);
 			session.spawn_removed.connect (on_spawn_removed);
 			session.child_added.connect (on_child_added);
@@ -1364,6 +1904,7 @@ namespace Frida {
 		}
 
 		private void detach_host_session (HostSession session) {
+			session.spawn_gating_disabled.disconnect (on_spawn_gating_disabled);
 			session.spawn_added.disconnect (on_spawn_added);
 			session.spawn_removed.disconnect (on_spawn_removed);
 			session.child_added.disconnect (on_child_added);
@@ -1489,6 +2030,10 @@ namespace Frida {
 				agent_sessions.unset (id);
 		}
 
+		private void on_spawn_gating_disabled (SpawnGatingDisabledReason reason) {
+			spawn_gating_disabled (reason);
+		}
+
 		private void on_spawn_added (HostSpawnInfo info) {
 			spawn_added (Spawn.from_info (info));
 		}
@@ -1529,9 +2074,21 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * The kind of a {@link Device}.
+	 */
 	public enum DeviceType {
+		/**
+		 * The local system.
+		 */
 		LOCAL,
+		/**
+		 * A device reached over the network.
+		 */
 		REMOTE,
+		/**
+		 * A USB-connected device.
+		 */
 		USB;
 
 		public static DeviceType from_nick (string nick) throws Error {
@@ -1543,22 +2100,38 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Options for connecting to a remote device with
+	 * {@link DeviceManager.add_remote_device}.
+	 */
 	public sealed class RemoteDeviceOptions : Object {
+		/**
+		 * TLS certificate to present, for connections that require one.
+		 */
 		public TlsCertificate? certificate {
 			get;
 			set;
 		}
 
+		/**
+		 * Origin to send when connecting, if the server checks it.
+		 */
 		public string? origin {
 			get;
 			set;
 		}
 
+		/**
+		 * Authentication token to present to the server.
+		 */
 		public string? token {
 			get;
 			set;
 		}
 
+		/**
+		 * Interval between keepalive messages, in seconds, or -1 to disable.
+		 */
 		public int keepalive_interval {
 			get;
 			set;
@@ -1566,6 +2139,1251 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * How a Barebone device presents itself. Pass it to
+	 * {@link DeviceManager.add_barebone_device}.
+	 */
+	public sealed class BareboneDeviceOptions : Object {
+		/**
+		 * A stable identifier to give the device, or null to generate one. A caller
+		 * that derives it from something it persists gets the same id back every
+		 * time it adds the device, even across a restart of its own, so anything
+		 * that refers to the target by device id stays valid.
+		 */
+		public string? id {
+			get;
+			set;
+		}
+
+		/**
+		 * What to call the device, or null to name it after the backend.
+		 */
+		public string? name {
+			get;
+			set;
+		}
+
+		/**
+		 * Icon to represent the device with, built by {@link icon_from_png} or
+		 * {@link icon_from_rgba}, or null to use the backend's own.
+		 */
+		public Variant? icon {
+			get;
+			set;
+		}
+	}
+
+	/**
+	 * Builds an icon out of a PNG image, in the shape {@link Device.icon} has.
+	 */
+	public Variant icon_from_png (uint8[] png, uint16 width, uint16 height) {
+		return make_icon ("png", png, width, height);
+	}
+
+	/**
+	 * Builds an icon out of premultiplied RGBA pixels, in the shape
+	 * {@link Device.icon} has.
+	 */
+	public Variant icon_from_rgba (uint8[] pixels, uint16 width, uint16 height) {
+		return make_icon ("rgba", pixels, width, height);
+	}
+
+	private Variant make_icon (string format, uint8[] data, uint16 width, uint16 height) {
+		var image = new Bytes (data);
+		var builder = new VariantBuilder (VariantType.VARDICT);
+		builder.add ("{sv}", "format", new Variant.string (format));
+		builder.add ("{sv}", "width", new Variant.uint16 (width));
+		builder.add ("{sv}", "height", new Variant.uint16 (height));
+		builder.add ("{sv}", "image", Variant.new_from_data (new VariantType ("ay"), image.get_data (), true, image));
+		return builder.end ();
+	}
+
+	/**
+	 * Barebone backend configuration. Pass it to
+	 * {@link DeviceManager.add_barebone_device} to add a device of your own.
+	 *
+	 * The default Barebone device, whose ID is 'barebone', is instead configured through the
+	 * FRIDA_BAREBONE_CONFIG environment variable, which should point to the filesystem path of a
+	 * JSON-encoded configuration file.
+	 *
+	 * Example JSON configurations:
+	 *
+	 * 1. Using all defaults:
+	 * {
+	 *   "connection": {
+	 *     "host": "127.0.0.1",
+	 *     "port": 3333
+	 *   }
+	 * }
+	 *
+	 * 2. Using a physical memory allocator:
+	 *  {
+	 *    "connection": {
+	 *      "host": "127.0.0.1",
+	 *      "port": 9000
+	 *    },
+	 *    "allocator": {
+	 *      "mode": "physical",
+	 *      "physical_base": "0x8ec9b4000"
+	 *    }
+	 *  }
+	 *
+	 * 3. Using target-specific allocation functions:
+	 *  {
+	 *    "connection": {
+	 *      "host": "127.0.0.1",
+	 *      "port": 9000
+	 *    },
+	 *    "allocator": {
+	 *      "mode": "target-functions",
+	 *      "alloc_function": "0xfffffff007a3c278",
+	 *      "free_function": "0xfffffff007a3c338"
+	 *    }
+	 *  }
+	 *
+	 * 4. Spelling out the arguments those functions take, for the ones that don't take the
+	 *    size first, such as NT's ExAllocatePoolWithTag(pool_type, size, tag):
+	 *  {
+	 *    "allocator": {
+	 *      "mode": "target-functions",
+	 *      "alloc_function": "0x804e1000",
+	 *      "alloc_arguments": [ "0", "size", "0x64697246" ],
+	 *      "free_function": "0x804e2000",
+	 *      "free_arguments": [ "address", "0x64697246" ]
+	 *    }
+	 *  }
+	 *
+	 * 5. Injecting a remote agent:
+	 *  {
+	 *    "kernel": "xnu",
+	 *    "agent": {
+	 *      "type": "injected",
+	 *      "image": "/path/to/target-xnu/aarch64-unknown-none-pic/release/frida-barebone-agent",
+	 *      "transport": {
+	 *        "type": "uart",
+	 *        "path": "/path/to/uart1.sock",
+	 *        "mmio": 9481240576,
+	 *        "irq": 436,
+	 *        "interrupt_parent": 32
+	 *      }
+	 *    },
+	 *    "image": {
+	 *      "type": "xnu-kernelcache",
+	 *      "file": "/path/to/kernelcache.research.iphone12b",
+	 *      "base": "0xfffffff007004000"
+	 *    }
+	 *  }
+	 *
+	 * 6. Naming a Linux kernel, as the image itself or as the System.map beside it:
+	 *  {
+	 *    "kernel": "linux",
+	 *    "image": {
+	 *      "type": "linux-kernel-image",
+	 *      "file": "/path/to/Image"
+	 *    }
+	 *  }
+	 *  {
+	 *    "kernel": "linux",
+	 *    "image": {
+	 *      "type": "linux-system-map",
+	 *      "file": "/path/to/System.map"
+	 *    }
+	 *  }
+	 */
+	public sealed class BareboneConfig : Object, Json.Serializable {
+		public BareboneConnectionConfig connection {
+			get;
+			set;
+			default = new BareboneConnectionConfig ();
+		}
+
+		public BareboneAllocatorConfig? allocator {
+			get;
+			set;
+		}
+
+		public BareboneAgentConfig? agent {
+			get;
+			set;
+		}
+
+		public BareboneImageConfig? image {
+			get;
+			set;
+		}
+
+		public BareboneKernelKind kernel {
+			get;
+			set;
+			default = AUTO;
+		}
+
+		public void check () throws Error {
+			connection.check ();
+			if (allocator != null)
+				allocator.check ();
+			if (agent != null)
+				agent.check ();
+			if (image != null)
+				image.check ();
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "allocator") {
+				BareboneAllocatorConfig? allocator = null;
+				Type t = typeof (BareboneInvalidAllocatorConfig);
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					switch (property_node.get_object ().get_string_member_with_default ("mode", "invalid")) {
+					case "physical":
+						t = typeof (BarebonePhysicalAllocatorConfig);
+						break;
+					case "target-functions":
+						t = typeof (BareboneTargetFunctionsAllocatorConfig);
+						break;
+					default:
+						break;
+					}
+					allocator = (BareboneAllocatorConfig) Json.gobject_deserialize (t, property_node);
+				} else {
+					allocator = new BareboneInvalidAllocatorConfig ();
+				}
+
+				var v = Value (t);
+				v.set_object (allocator);
+				value = v;
+				return true;
+			}
+
+			if (property_name == "agent") {
+				BareboneAgentConfig agent = new BareboneInvalidAgentConfig ();
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					Type t = typeof (BareboneInvalidAgentConfig);
+					switch (property_node.get_object ().get_string_member_with_default ("type", "invalid")) {
+					case "injected":
+						t = typeof (BareboneInjectedAgentConfig);
+						break;
+					case "resident":
+						t = typeof (BareboneResidentAgentConfig);
+						break;
+					default:
+						break;
+					}
+					agent = (BareboneAgentConfig) Json.gobject_deserialize (t, property_node);
+				}
+				var v = Value (typeof (BareboneAgentConfig));
+				v.set_object (agent);
+				value = v;
+				return true;
+			}
+
+			if (property_name == "image") {
+				var v = Value (typeof (BareboneImageConfig));
+				v.set_object (deserialize_image (property_node));
+				value = v;
+				return true;
+			}
+
+			if (property_name == "kernel") {
+				var v = Value (typeof (BareboneKernelKind));
+				v.set_enum (parse_kernel_kind (property_node.get_string ()));
+				value = v;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+
+		private static BareboneImageConfig deserialize_image (Json.Node node) {
+			if (node.get_node_type () != Json.NodeType.OBJECT)
+				return new BareboneInvalidImageConfig ("Config for 'image' is invalid");
+
+			unowned Json.Object obj = node.get_object ();
+			string kind = obj.get_string_member_with_default ("type", "");
+
+			if (kind != "xnu-kernelcache" && kind != "linux-kernel-image" && kind != "linux-system-map") {
+				return new BareboneInvalidImageConfig (
+					"Config for 'image.type' must name what the image is");
+			}
+
+			string file = obj.get_string_member_with_default ("file", "");
+			if (file == "")
+				return new BareboneInvalidImageConfig ("Config for 'image.file' is missing");
+
+			try {
+				if (kind == "xnu-kernelcache") {
+					var xnu = (BareboneXnuKernelcacheConfig) Json.gobject_deserialize (
+						typeof (BareboneXnuKernelcacheConfig), node);
+					xnu.kernelcache = XnuKernelcache.open (file);
+					return xnu;
+				}
+
+				var config = (BareboneLinuxKernelConfig) Json.gobject_deserialize (
+					typeof (BareboneLinuxKernelConfig), node);
+				// FIXME: Work around Vala compiler bug where upcasting the result inside the
+				//        ?: drops its ownership, freeing it before set_kernel () stores it.
+				if (kind == "linux-system-map")
+					config.kernel = LinuxSystemMap.open (file);
+				else
+					config.kernel = LinuxKernelImage.open (file);
+				return config;
+			} catch (Error e) {
+				return new BareboneInvalidImageConfig (e.message);
+			}
+		}
+
+		private static BareboneKernelKind parse_kernel_kind (string? name) {
+			switch (name) {
+				case "bare":	return BareboneKernelKind.BARE;
+				case "win9x":	return BareboneKernelKind.WIN9X;
+				case "winnt":	return BareboneKernelKind.WINNT;
+				case "xnu":	return BareboneKernelKind.XNU;
+				case "linux":	return BareboneKernelKind.LINUX;
+				default:	return BareboneKernelKind.AUTO;
+			}
+		}
+	}
+
+	/**
+	 * Selects which bring-up dance the target kernel needs before the agent can be
+	 * injected. AUTO infers XNU when an image is configured, and BARE otherwise.
+	 */
+	public enum BareboneKernelKind {
+		AUTO,
+		BARE,
+		WIN9X,
+		WINNT,
+		XNU,
+		LINUX
+	}
+
+	public sealed class BareboneConnectionConfig : Object, Json.Serializable {
+		public string host {
+			get;
+			set;
+			default = "127.0.0.1";
+		}
+
+		public uint16 port {
+			get;
+			set;
+			default = 3333;
+		}
+
+		/**
+		 * The local process hosting the stub, when there is one. Used to read guest physical
+		 * memory for the VZ flavor, and to instrument the Android emulator's HVF-backed gdbstub
+		 * (which is otherwise unusable) for the GDB_REMOTE flavor. Left 0 when the stub is remote.
+		 */
+		public uint pid {
+			get;
+			set;
+			default = 0;
+		}
+
+		public BareboneStubFlavor flavor {
+			get;
+			set;
+			default = GDB_REMOTE;
+		}
+
+		public void check () throws Error {
+			if ((flavor == VZ || flavor == ANDROID_EMULATOR) && pid == 0)
+				throw new Error.INVALID_ARGUMENT (
+					"Config for 'connection.pid' is required to reach the stub's hosting process");
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "flavor") {
+				var v = Value (typeof (BareboneStubFlavor));
+				v.set_enum (parse_stub_flavor (property_node.get_string ()));
+				value = v;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+
+		private static BareboneStubFlavor parse_stub_flavor (string? name) {
+			switch (name) {
+				case "vz":			return BareboneStubFlavor.VZ;
+				case "parallels":		return BareboneStubFlavor.PARALLELS;
+				case "android-emulator":	return BareboneStubFlavor.ANDROID_EMULATOR;
+				case "virtualbox":		return BareboneStubFlavor.VIRTUALBOX;
+				case "virtualbox-console":	return BareboneStubFlavor.VIRTUALBOX_CONSOLE;
+				default:			return BareboneStubFlavor.GDB_REMOTE;
+			}
+		}
+	}
+
+	/**
+	 * Selects which stub the backend is talking to, and thereby what the connection needs.
+	 * GDB_REMOTE drives the generic client (QEMU, Corellium, debugserver) over host/port. VZ
+	 * drives the Apple Virtualization.framework kernel stub, whose lldb-flavoured quirks the
+	 * generic client cannot handle, and reads guest physical memory from the local process at
+	 * pid. PARALLELS drives the debug server of Parallels Desktop. ANDROID_EMULATOR speaks the
+	 * generic dialect over host/port but its gdbstub is unusable until instrumented, so it too
+	 * requires the local process at pid. VIRTUALBOX drives the stub built into VirtualBox, which
+	 * answers one request at a time and thus cannot be spoken to in the pipelined manner the
+	 * generic client uses. VIRTUALBOX_CONSOLE drives its debugger console instead, which can
+	 * write memory and set registers where the stub cannot.
+	 */
+	public enum BareboneStubFlavor {
+		GDB_REMOTE,
+		VZ,
+		PARALLELS,
+		ANDROID_EMULATOR,
+		VIRTUALBOX,
+		VIRTUALBOX_CONSOLE
+	}
+
+	public abstract class BareboneAllocatorConfig : Object {
+		public abstract void check () throws Error;
+	}
+
+	public sealed class BareboneInvalidAllocatorConfig : BareboneAllocatorConfig {
+		public override void check () throws Error {
+			throw new Error.NOT_SUPPORTED ("Config for 'allocator' is invalid");
+		}
+	}
+
+	public sealed class BarebonePhysicalAllocatorConfig : BareboneAllocatorConfig, Json.Serializable {
+		public BareboneMemoryAddress physical_base {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (physical_base == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'allocator.physical_base' is missing");
+			physical_base.check ();
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "physical_base") {
+				value = BareboneMemoryAddress.deserialize ("allocator.physical_base", property_node);
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+	}
+
+	public sealed class BareboneTargetFunctionsAllocatorConfig : BareboneAllocatorConfig, Json.Serializable {
+		public BareboneMemoryAddress alloc_function {
+			get;
+			set;
+		}
+
+		public BareboneMemoryAddress free_function {
+			get;
+			set;
+		}
+
+		/** Extra second argument passed to alloc_function. Modern XNU data allocators are
+		 * kalloc_data_external(size, flags); QEMU's kalloc(size) ignores it. Defaults to zero. */
+		public uint64 alloc_flags {
+			get;
+			set;
+			default = 0;
+		}
+
+		/** Full argument list for alloc_function, for allocators that don't take the size first.
+		 * NT's ExAllocatePoolWithTag(pool_type, size, tag) is ["0", "size", "0x64697246"].
+		 * Defaults to ["size", alloc_flags]. */
+		internal Gee.List<BareboneCallArgument>? alloc_arguments {
+			get;
+			set;
+		}
+
+		/** Full argument list for free_function. Defaults to ["address", "size"]. */
+		internal Gee.List<BareboneCallArgument>? free_arguments {
+			get;
+			set;
+		}
+
+		/**
+		 * Removes any configured arguments for alloc_function, restoring the default of
+		 * ["size", alloc_flags].
+		 */
+		public void clear_alloc_arguments () {
+			alloc_arguments = null;
+		}
+
+		/**
+		 * Adds an argument to pass to alloc_function, for allocators that don't take the size
+		 * first. NT's ExAllocatePoolWithTag(pool_type, size, tag) is ["0", "size", "0x64697246"].
+		 *
+		 * @param argument the argument to add
+		 */
+		public void add_alloc_argument (BareboneCallArgument argument) {
+			if (alloc_arguments == null)
+				alloc_arguments = new Gee.ArrayList<BareboneCallArgument> ();
+			alloc_arguments.add (argument);
+		}
+
+		/**
+		 * Invokes @func for each configured alloc_function argument.
+		 *
+		 * @param func function called with each argument
+		 */
+		public void enumerate_alloc_arguments (Func<BareboneCallArgument> func) {
+			if (alloc_arguments == null)
+				return;
+			foreach (var argument in alloc_arguments)
+				func (argument);
+		}
+
+		/**
+		 * Removes any configured arguments for free_function, restoring the default of
+		 * ["address", "size"].
+		 */
+		public void clear_free_arguments () {
+			free_arguments = null;
+		}
+
+		/**
+		 * Adds an argument to pass to free_function.
+		 *
+		 * @param argument the argument to add
+		 */
+		public void add_free_argument (BareboneCallArgument argument) {
+			if (free_arguments == null)
+				free_arguments = new Gee.ArrayList<BareboneCallArgument> ();
+			free_arguments.add (argument);
+		}
+
+		/**
+		 * Invokes @func for each configured free_function argument.
+		 *
+		 * @param func function called with each argument
+		 */
+		public void enumerate_free_arguments (Func<BareboneCallArgument> func) {
+			if (free_arguments == null)
+				return;
+			foreach (var argument in free_arguments)
+				func (argument);
+		}
+
+		public override void check () throws Error {
+			if (alloc_function == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'allocator.alloc_function' is missing");
+			alloc_function.check ();
+
+			if (free_function == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'allocator.free_function' is missing");
+			free_function.check ();
+
+			check_arguments ("allocator.alloc_arguments", alloc_arguments, SIZE);
+			check_arguments ("allocator.free_arguments", free_arguments, ADDRESS);
+		}
+
+		public Gee.List<BareboneCallArgument> _effective_alloc_arguments () {
+			if (alloc_arguments != null)
+				return alloc_arguments;
+
+			var arguments = new Gee.ArrayList<BareboneCallArgument> ();
+			arguments.add (new BareboneCallArgument (SIZE, 0));
+			arguments.add (new BareboneCallArgument (LITERAL, alloc_flags));
+			return arguments;
+		}
+
+		public Gee.List<BareboneCallArgument> _effective_free_arguments () {
+			if (free_arguments != null)
+				return free_arguments;
+
+			var arguments = new Gee.ArrayList<BareboneCallArgument> ();
+			arguments.add (new BareboneCallArgument (ADDRESS, 0));
+			arguments.add (new BareboneCallArgument (SIZE, 0));
+			return arguments;
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "alloc-function") {
+				value = BareboneMemoryAddress.deserialize ("allocator.alloc_function", property_node);
+				return true;
+			}
+
+			if (property_name == "free-function") {
+				value = BareboneMemoryAddress.deserialize ("allocator.free_function", property_node);
+				return true;
+			}
+
+			if (property_name == "alloc-arguments" || property_name == "free-arguments") {
+				value = deserialize_arguments (property_node);
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+
+		private static void check_arguments (string label, Gee.List<BareboneCallArgument>? arguments, BareboneCallArgumentRole required)
+				throws Error {
+			if (arguments == null)
+				return;
+
+			if (arguments.is_empty)
+				throw new Error.NOT_SUPPORTED ("Config for '%s' is invalid", label);
+
+			foreach (BareboneCallArgument a in arguments) {
+				if (a.role == required)
+					return;
+			}
+
+			throw new Error.NOT_SUPPORTED ("Config for '%s' must mention '%s'", label,
+				(required == SIZE) ? "size" : "address");
+		}
+
+		private static Value deserialize_arguments (Json.Node node) {
+			Gee.List<BareboneCallArgument>? arguments = null;
+
+			if (node.get_node_type () == Json.NodeType.ARRAY) {
+				arguments = new Gee.ArrayList<BareboneCallArgument> ();
+
+				node.get_array ().foreach_element ((array, index, element) => {
+					if (arguments == null)
+						return;
+
+					BareboneCallArgument? a = BareboneCallArgument.parse (element);
+					if (a == null)
+						arguments = null;
+					else
+						arguments.add (a);
+				});
+			}
+
+			var v = Value (typeof (Gee.List));
+			v.set_object (arguments);
+			return v;
+		}
+	}
+
+	/**
+	 * One argument in an allocator's argument list: either the requested size, the address being
+	 * freed, or a constant the target function needs in that slot.
+	 */
+	public sealed class BareboneCallArgument : Object {
+		public BareboneCallArgumentRole role {
+			get;
+			construct;
+		}
+
+		public uint64 value {
+			get;
+			construct;
+		}
+
+		public BareboneCallArgument (BareboneCallArgumentRole role, uint64 value) {
+			Object (role: role, value: value);
+		}
+
+		internal static BareboneCallArgument? parse (Json.Node node) {
+			if (node.get_value_type () == typeof (string)) {
+				unowned string text = node.get_string ();
+				if (text == "size")
+					return new BareboneCallArgument (SIZE, 0);
+				if (text == "address")
+					return new BareboneCallArgument (ADDRESS, 0);
+			}
+
+			uint64 literal;
+			if (!BareboneMemoryAddress.try_deserialize (node, out literal))
+				return null;
+			return new BareboneCallArgument (LITERAL, literal);
+		}
+	}
+
+	public enum BareboneCallArgumentRole {
+		SIZE,
+		ADDRESS,
+		LITERAL
+	}
+
+	public abstract class BareboneAgentConfig : Object {
+		public abstract void check () throws Error;
+	}
+
+	public sealed class BareboneInvalidAgentConfig : BareboneAgentConfig {
+		public override void check () throws Error {
+			throw new Error.NOT_SUPPORTED ("Config for 'agent' is invalid");
+		}
+	}
+
+	public sealed class BareboneInjectedAgentConfig : BareboneAgentConfig, Json.Serializable {
+		public Bytes image {
+			get;
+			set;
+		}
+
+		public BareboneInjectingTransportConfig transport {
+			get;
+			set;
+		}
+
+		public BareboneInjectedAgentConfig.from_bytes (Bytes image, BareboneInjectingTransportConfig transport) {
+			Object (image: image, transport: transport);
+		}
+
+		public BareboneInjectedAgentConfig.from_file (string path, BareboneInjectingTransportConfig transport) throws Error {
+			Object (image: map_agent_file (path), transport: transport);
+		}
+
+		public override void check () throws Error {
+			if (image == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.image' is missing");
+			if (transport == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport' is missing");
+			transport.check ();
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "image") {
+				Bytes? image = null;
+				if (property_node.get_node_type () == Json.NodeType.VALUE) {
+					try {
+						image = map_agent_file (property_node.get_string ());
+					} catch (Error e) {
+					}
+				}
+				var v = Value (typeof (Bytes));
+				v.set_boxed (image);
+				value = v;
+				return true;
+			}
+
+			if (property_name == "transport") {
+				BareboneInjectingTransportConfig? transport = null;
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					Type t = Type.INVALID;
+					switch (property_node.get_object ().get_string_member_with_default ("type", "")) {
+					case "hostlink":
+						t = typeof (BareboneHostlinkTransportConfig);
+						break;
+					case "vsock":
+						t = typeof (BareboneVsockTransportConfig);
+						break;
+					case "serial":
+						t = typeof (BareboneSerialTransportConfig);
+						break;
+					case "uart":
+						t = typeof (BareboneUartTransportConfig);
+						break;
+					case "pipe-vsock":
+						t = typeof (BareboneVsockPipeTransportConfig);
+						break;
+					case "pipe-goldfish":
+						t = typeof (BareboneGoldfishPipeTransportConfig);
+						break;
+					default:
+						break;
+					}
+					if (t != Type.INVALID)
+						transport = (BareboneInjectingTransportConfig) Json.gobject_deserialize (t, property_node);
+				}
+				var v = Value (typeof (BareboneInjectingTransportConfig));
+				v.set_object (transport);
+				value = v;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+
+		private static Bytes map_agent_file (string path) throws Error {
+			try {
+				return new MappedFile (path, false).get_bytes ();
+			} catch (GLib.Error e) {
+				throw new Error.INVALID_ARGUMENT ("%s", e.message);
+			}
+		}
+	}
+
+	public sealed class BareboneResidentAgentConfig : BareboneAgentConfig, Json.Serializable {
+		public BareboneResidentTransportConfig transport {
+			get;
+			set;
+		}
+
+		public BareboneResidentAgentConfig (BareboneResidentTransportConfig transport) {
+			Object (transport: transport);
+		}
+
+		public override void check () throws Error {
+			if (transport == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport' is missing");
+			transport.check ();
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "transport") {
+				BareboneResidentTransportConfig? transport = null;
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					Type t = Type.INVALID;
+					switch (property_node.get_object ().get_string_member_with_default ("type", "")) {
+					case "device":
+						t = typeof (BareboneDeviceTransportConfig);
+						break;
+					case "socket":
+						t = typeof (BareboneSocketTransportConfig);
+						break;
+					default:
+						break;
+					}
+					if (t != Type.INVALID)
+						transport = (BareboneResidentTransportConfig) Json.gobject_deserialize (t, property_node);
+				}
+				var v = Value (typeof (BareboneResidentTransportConfig));
+				v.set_object (transport);
+				value = v;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+	}
+
+	public abstract class BareboneTransportConfig : Object {
+		public abstract void check () throws Error;
+	}
+
+	public abstract class BareboneInjectingTransportConfig : BareboneTransportConfig {
+	}
+
+	public abstract class BareboneResidentTransportConfig : BareboneTransportConfig {
+	}
+
+	public sealed class BareboneHostlinkTransportConfig : BareboneInjectingTransportConfig, Json.Serializable {
+		public string qmp {
+			get;
+			set;
+		}
+
+		public string? bus {
+			get;
+			set;
+		}
+
+		public BareboneHostlinkFabric fabric {
+			get;
+			set;
+			default = new BareboneHostlinkPortsFabric ();
+		}
+
+		public override void check () throws Error {
+			if (qmp == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.qmp' is missing");
+#if WINDOWS
+			if (!qmp.has_prefix ("tcp:"))
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.qmp' must be a TCP endpoint on this OS");
+#else
+			if (!qmp.has_prefix ("unix:"))
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.qmp' must be a UNIX socket for now");
+#endif
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "fabric") {
+				BareboneHostlinkFabric fabric = new BareboneHostlinkPortsFabric ();
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					Type t = typeof (BareboneHostlinkPortsFabric);
+					switch (property_node.get_object ().get_string_member_with_default ("type", "ports")) {
+					case "ecam":
+						t = typeof (BareboneHostlinkEcamFabric);
+						break;
+					case "mmio":
+						t = typeof (BareboneHostlinkMmioFabric);
+						break;
+					default:
+						break;
+					}
+					fabric = (BareboneHostlinkFabric) Json.gobject_deserialize (t, property_node);
+				}
+				var v = Value (typeof (BareboneHostlinkFabric));
+				v.set_object (fabric);
+				value = v;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+	}
+
+	public abstract class BareboneHostlinkFabric : Object {
+	}
+
+	public sealed class BareboneHostlinkEcamFabric : BareboneHostlinkFabric {
+		public uint64 ecam {
+			get;
+			set;
+		}
+
+		public BareboneHostlinkEcamFabric (uint64 ecam) {
+			Object (ecam: ecam);
+		}
+	}
+
+	public sealed class BareboneHostlinkPortsFabric : BareboneHostlinkFabric {
+	}
+
+	public sealed class BareboneHostlinkMmioFabric : BareboneHostlinkFabric {
+	}
+
+	/**
+	 * Vsock transport. The agent inside the guest kernel connects out to the host
+	 * over AF_VSOCK on `port`. The host can't speak vsock directly from frida-core
+	 * (the hypervisor proxies it), so a UNIX-socket bridge is provided by the
+	 * embedder (e.g. vphone-cli); frida-core just reads/writes that socket.
+	 */
+	public sealed class BareboneVsockTransportConfig : BareboneInjectingTransportConfig {
+		/** Path to a UNIX socket the embedder has bridged to the guest's hostlink endpoint. */
+		public string socket_path {
+			get;
+			set;
+		}
+
+		/** Vsock port the guest agent will connect to (advertised to the agent via its config). */
+		public uint port {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (socket_path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.socket_path' is missing");
+			if (port == 0)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.port' is missing");
+		}
+	}
+
+	/**
+	 * Serial transport. The guest kernel holds a serial port open, and the hypervisor
+	 * backs that port with a UNIX socket on the host: Parallels Desktop does this for
+	 * `prlctl set <vm> --device-add serial --socket <path>`, once the device has also
+	 * been connected with `--device-connect`. Both ends block, so neither polls.
+	 *
+	 * Note that bytes written while nothing is attached to the socket are dropped
+	 * rather than buffered, so the host attaches before the agent is let go.
+	 */
+	public sealed class BareboneSerialTransportConfig : BareboneInjectingTransportConfig {
+		public string path {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.path' is missing");
+		}
+	}
+
+	/**
+	 * A UART of the guest that its kernel leaves alone, driven by the agent itself. The host
+	 * reaches the other end of it through the UNIX socket at `path`.
+	 */
+	public sealed class BareboneUartTransportConfig : BareboneInjectingTransportConfig {
+		public string path {
+			get;
+			set;
+		}
+
+		/** Physical address of the UART's registers. */
+		public uint64 mmio {
+			get;
+			set;
+		}
+
+		/** The UART's line on its interrupt controller. */
+		public uint irq {
+			get;
+			set;
+		}
+
+		/** Device tree phandle of that interrupt controller. */
+		public uint interrupt_parent {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.path' is missing");
+			if (mmio == 0)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.mmio' is missing");
+			if (interrupt_parent == 0)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.interrupt_parent' is missing");
+		}
+	}
+
+	/**
+	 * Hostlink over the Android emulator's pipe-over-vsock bridge: the guest agent
+	 * connects out over AF_VSOCK to the connector port and hands it a "pipe:unix:<path>"
+	 * request, and the emulator connects that stream to the UNIX socket at `socket_path`,
+	 * which frida-core listens on. The qemu-side shim whitelists the path first.
+	 */
+	public sealed class BareboneVsockPipeTransportConfig : BareboneInjectingTransportConfig {
+		/** UNIX socket frida-core listens on and the agent names in its handshake. */
+		public string socket_path {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (socket_path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.socket_path' is missing");
+		}
+	}
+
+	/**
+	 * Hostlink over the Android emulator's QEMU pipe, which is how it carries adb:
+	 * the guest agent opens /dev/qemu_pipe and names the "pipe:unix:<path>" service,
+	 * and the emulator joins that stream to the UNIX socket at `socket_path`, which
+	 * frida-core listens on. The path has to be one the emulator was told to allow.
+	 */
+	public sealed class BareboneGoldfishPipeTransportConfig : BareboneInjectingTransportConfig {
+		/** UNIX socket frida-core listens on and the agent names in its handshake. */
+		public string socket_path {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (socket_path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.socket_path' is missing");
+		}
+	}
+
+	/**
+	 * An agent already resident in the target, reached through a device node it
+	 * exposes. Nothing is injected, so there is no image and no stub.
+	 */
+	public sealed class BareboneDeviceTransportConfig : BareboneResidentTransportConfig {
+		public string path {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.path' is missing");
+		}
+	}
+
+	/**
+	 * An agent already resident in the target, reached over a UNIX socket that the
+	 * hypervisor has bridged to a port the guest kernel holds open. Nothing is
+	 * injected, so there is no image and no stub.
+	 */
+	public sealed class BareboneSocketTransportConfig : BareboneResidentTransportConfig {
+		public string path {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (path == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'agent.transport.path' is missing");
+		}
+	}
+
+	public abstract class BareboneImageConfig : Object, Json.Serializable {
+		public BareboneMemoryAddress base {
+			get;
+			set;
+		}
+
+		internal Gee.Map<string, uint64?> symbols {
+			get;
+			set;
+			default = new Gee.HashMap<string, uint64?> ();
+		}
+
+		/**
+		 * Removes all configured symbols.
+		 */
+		public void clear_symbols () {
+			symbols = new Gee.HashMap<string, uint64?> ();
+		}
+
+		/**
+		 * Adds a symbol that the image itself doesn't provide.
+		 *
+		 * @param name the symbol's name
+		 * @param address the symbol's address, relative to the image's base
+		 */
+		public void add_symbol (string name, uint64 address) {
+			if (symbols == null)
+				symbols = new Gee.HashMap<string, uint64?> ();
+			symbols[name] = address;
+		}
+
+		/**
+		 * Invokes @func for each configured symbol.
+		 *
+		 * @param func function called with each symbol's name and address
+		 */
+		public void enumerate_symbols (HFunc<string, uint64?> func) {
+			if (symbols == null)
+				return;
+			foreach (var e in symbols.entries)
+				func (e.key, e.value);
+		}
+
+		public virtual void check () throws Error {
+			if (@base != null)
+				@base.check ();
+
+			if (symbols == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'image.symbols' is invalid");
+		}
+
+		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
+			if (property_name == "base") {
+				value = BareboneMemoryAddress.deserialize ("image.base", property_node);
+				return true;
+			}
+
+			if (property_name == "symbols") {
+				Gee.Map<string, uint64?> syms = null;
+
+				if (property_node.get_node_type () == Json.NodeType.OBJECT) {
+					syms = new Gee.HashMap<string, uint64?> ();
+
+					property_node.get_object ().foreach_member ((obj, name, node) => {
+						if (syms == null)
+							return;
+
+						uint64 addr;
+						if (!BareboneMemoryAddress.try_deserialize (node, out addr)) {
+							syms = null;
+							return;
+						}
+
+						syms[name] = addr;
+					});
+				}
+
+				value = syms;
+				return true;
+			}
+
+			value = Value (pspec.value_type);
+			return false;
+		}
+	}
+
+	public sealed class BareboneInvalidImageConfig : BareboneImageConfig {
+		private string reason;
+
+		internal BareboneInvalidImageConfig (string reason) {
+			this.reason = reason;
+		}
+
+		public override void check () throws Error {
+			throw new Error.NOT_SUPPORTED ("%s", reason);
+		}
+	}
+
+	/**
+	 * An XNU kernelcache already read, so a caller that has one does not name a path.
+	 */
+	public sealed class BareboneXnuKernelcacheConfig : BareboneImageConfig {
+		public XnuKernelcache kernelcache {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (kernelcache == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'image.kernelcache' is missing");
+
+			base.check ();
+		}
+	}
+
+	/**
+	 * A Linux kernel already read, as an image or as the System.map beside it, so a caller
+	 * that asked it what the kernel names does not pay for it twice.
+	 */
+	public sealed class BareboneLinuxKernelConfig : BareboneImageConfig {
+		public LinuxKernelSymbols kernel {
+			get;
+			set;
+		}
+
+		public override void check () throws Error {
+			if (kernel == null)
+				throw new Error.NOT_SUPPORTED ("Config for 'image.kernel' is missing");
+
+			base.check ();
+		}
+	}
+
+	public abstract class BareboneMemoryAddress : Object {
+		public string label {
+			get;
+			construct;
+		}
+
+		public uint64 address {
+			get;
+			construct;
+		}
+
+		public abstract void check () throws Error;
+
+		internal static BareboneMemoryAddress deserialize (string label, Json.Node node) {
+			uint64 address;
+			if (!try_deserialize (node, out address))
+				return new BareboneInvalidMemoryAddress (label);
+			return new BareboneNonNullMemoryAddress (label, address);
+		}
+
+		internal static bool try_deserialize (Json.Node node, out uint64 address) {
+			Type t = node.get_value_type ();
+
+			if (t == typeof (string))
+				return uint64.try_parse (node.get_string (), out address, null, 16);
+
+			if (t == typeof (int64)) {
+				address = node.get_int ();
+				return true;
+			}
+
+			address = 0;
+			return false;
+		}
+	}
+
+	public sealed class BareboneInvalidMemoryAddress : BareboneMemoryAddress {
+		public BareboneInvalidMemoryAddress (string label) {
+			Object (label: label);
+		}
+
+		public override void check () throws Error {
+			throw new Error.NOT_SUPPORTED ("Config for '%s' is invalid", label);
+		}
+	}
+
+	public sealed class BareboneNonNullMemoryAddress : BareboneMemoryAddress {
+		public BareboneNonNullMemoryAddress (string label, uint64 address) {
+			Object (label: label, address: address);
+		}
+
+		public override void check () throws Error {
+			if (address == 0)
+				throw new Error.NOT_SUPPORTED ("Config for '%s' cannot be NULL", label);
+		}
+	}
+
+	/**
+	 * An immutable list of {@link Application} objects.
+	 */
 	public sealed class ApplicationList : Object {
 		private Gee.List<Application> items;
 
@@ -1573,31 +3391,57 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of applications in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the application at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the application
+		 */
 		public new Application get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Represents an application installed on a device.
+	 */
 	public sealed class Application : Object {
+		/**
+		 * The application's identifier, such as its bundle or package ID.
+		 */
 		public string identifier {
 			get;
 			construct;
 		}
 
+		/**
+		 * The application's display name.
+		 */
 		public string name {
 			get;
 			construct;
 		}
 
+		/**
+		 * The PID of the application if it is running, or 0 otherwise.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * Additional parameters describing the application, keyed by name.
+		 */
 		public HashTable<string, Variant> parameters {
 			get;
 			construct;
@@ -1608,6 +3452,9 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * An immutable list of {@link Process} objects.
+	 */
 	public sealed class ProcessList : Object {
 		private Gee.List<Process> items;
 
@@ -1615,26 +3462,49 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of processes in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the process at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the process
+		 */
 		public new Process get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Represents a process running on a device.
+	 */
 	public sealed class Process : Object {
+		/**
+		 * The process ID.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * The process name.
+		 */
 		public string name {
 			get;
 			construct;
 		}
 
+		/**
+		 * Additional parameters describing the process, keyed by name.
+		 */
 		public HashTable<string, Variant> parameters {
 			get;
 			construct;
@@ -1645,13 +3515,22 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Options for scoping and shaping a process query or match.
+	 */
 	public sealed class ProcessMatchOptions : Object {
+		/**
+		 * How long to wait for a match, in milliseconds, or 0 to not wait.
+		 */
 		public int timeout {
 			get;
 			set;
 			default = 0;
 		}
 
+		/**
+		 * How much detail to include about each process.
+		 */
 		public Scope scope {
 			get;
 			set;
@@ -1659,33 +3538,55 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Options controlling how a process is spawned with {@link Device.spawn}.
+	 */
 	public sealed class SpawnOptions : Object {
+		/**
+		 * The argument vector, replacing the default. The first element is
+		 * conventionally the program itself.
+		 */
 		public string[]? argv {
 			get;
 			set;
 		}
 
+		/**
+		 * The complete environment, replacing the default.
+		 */
 		public string[]? envp {
 			get;
 			set;
 		}
 
+		/**
+		 * Environment entries to add to or override in the default environment.
+		 */
 		public string[]? env {
 			get;
 			set;
 		}
 
+		/**
+		 * The working directory to start in.
+		 */
 		public string? cwd {
 			get;
 			set;
 		}
 
+		/**
+		 * How to set up the standard I/O streams of the new process.
+		 */
 		public Stdio stdio {
 			get;
 			set;
 			default = INHERIT;
 		}
 
+		/**
+		 * Auxiliary, platform-specific spawn parameters, keyed by name.
+		 */
 		public HashTable<string, Variant> aux {
 			get;
 			set;
@@ -1693,6 +3594,9 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * An immutable list of {@link Spawn} objects.
+	 */
 	public sealed class SpawnList : Object {
 		private Gee.List<Spawn> items;
 
@@ -1700,21 +3604,41 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of spawns in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the spawn at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the spawn
+		 */
 		public new Spawn get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Represents a process spawned and held suspended by spawn gating.
+	 */
 	public sealed class Spawn : Object {
+		/**
+		 * The process ID of the spawned process.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * The identifier of the program that was spawned, if known.
+		 */
 		public string? identifier {
 			get;
 			construct;
@@ -1733,6 +3657,9 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * An immutable list of {@link Child} objects.
+	 */
 	public sealed class ChildList : Object {
 		private Gee.List<Child> items;
 
@@ -1740,46 +3667,81 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of children in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the child at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the child
+		 */
 		public new Child get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Represents a child process observed while child gating is enabled.
+	 */
 	public sealed class Child : Object {
+		/**
+		 * The child's process ID.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * The process ID of the parent.
+		 */
 		public uint parent_pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * How the child came to be, such as fork or exec.
+		 */
 		public ChildOrigin origin {
 			get;
 			construct;
 		}
 
+		/**
+		 * The identifier of the program, if known.
+		 */
 		public string? identifier {
 			get;
 			construct;
 		}
 
+		/**
+		 * The path of the program image, if known.
+		 */
 		public string? path {
 			get;
 			construct;
 		}
 
+		/**
+		 * The argument vector the child was launched with, if known.
+		 */
 		public string[]? argv {
 			get;
 			construct;
 		}
 
+		/**
+		 * The environment the child was launched with, if known.
+		 */
 		public string[]? envp {
 			get;
 			construct;
@@ -1813,27 +3775,45 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Details of a process crash.
+	 */
 	public sealed class Crash : Object {
+		/**
+		 * The process ID that crashed.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * The name of the process that crashed.
+		 */
 		public string process_name {
 			get;
 			construct;
 		}
 
+		/**
+		 * A short, human-readable summary of the crash.
+		 */
 		public string summary {
 			get;
 			construct;
 		}
 
+		/**
+		 * The full crash report.
+		 */
 		public string report {
 			get;
 			construct;
 		}
 
+		/**
+		 * Additional parameters describing the crash, keyed by name.
+		 */
 		public HashTable<string, Variant> parameters {
 			get;
 			construct;
@@ -1862,8 +3842,21 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * A message bus for exchanging messages with a {@link Device}, obtained via
+	 * {@link Device.bus}.
+	 */
 	public sealed class Bus : Object {
+		/**
+		 * Emitted when the bus is detached from the device.
+		 */
 		public signal void detached ();
+		/**
+		 * Emitted when a message is received from the device.
+		 *
+		 * @param json the message as a JSON string
+		 * @param data binary data accompanying the message, if any
+		 */
 		public signal void message (string json, Bytes? data);
 
 		private weak Device device;
@@ -1877,10 +3870,19 @@ namespace Frida {
 			this.device = device;
 		}
 
+		/**
+		 * Checks whether the bus is currently detached.
+		 *
+		 * @return true if not attached
+		 */
 		public bool is_detached () {
 			return attach_request == null;
 		}
 
+		/**
+		 * Attaches to the device's message bus, after which messages can be
+		 * posted and received.
+		 */
 		public async void attach (Cancellable? cancellable = null) throws Error, IOError {
 			while (attach_request != null) {
 				try {
@@ -1956,6 +3958,12 @@ namespace Frida {
 			detached ();
 		}
 
+		/**
+		 * Posts a message to the bus.
+		 *
+		 * @param json the message as a JSON string
+		 * @param data binary data to accompany the message, if any
+		 */
 		public void post (string json, Bytes? data = null) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -1994,8 +4002,20 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * A connection to a device-specific service, opened via
+	 * {@link Device.open_service}.
+	 */
 	public sealed class Service : Object {
+		/**
+		 * Emitted when the service connection is closed.
+		 */
 		public signal void close ();
+		/**
+		 * Emitted when the service sends a message.
+		 *
+		 * @param message the message
+		 */
 		public signal void message (Variant message);
 
 		private ServiceSession? session;
@@ -2046,10 +4066,19 @@ namespace Frida {
 			session = null;
 		}
 
+		/**
+		 * Checks whether the service connection has been closed.
+		 *
+		 * @return true if closed
+		 */
 		public bool is_closed () {
 			return session == null;
 		}
 
+		/**
+		 * Activates the service, completing any handshake needed before
+		 * requests can be made.
+		 */
 		public async void activate (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -2070,6 +4099,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Cancels the service connection, closing it.
+		 */
 		public async void cancel (Cancellable? cancellable = null) throws IOError {
 			if (session == null)
 				return;
@@ -2096,6 +4128,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Sends a request to the service and waits for its response.
+		 *
+		 * @param parameters the request parameters
+		 * @return the service's response
+		 */
 		public async Variant request (Variant parameters, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -2146,14 +4184,31 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * A live connection to a process, obtained via {@link Device.attach},
+	 * through which scripts can be created and run.
+	 */
 	public sealed class Session : Object, AgentMessageSink {
+		/**
+		 * Emitted when the session is detached from the target process.
+		 *
+		 * @param reason why the session was detached
+		 * @param crash the crash that caused the detach, if any
+		 */
 		public signal void detached (SessionDetachReason reason, Crash? crash);
 
+		/**
+		 * The PID of the attached process.
+		 */
 		public uint pid {
 			get;
 			construct;
 		}
 
+		/**
+		 * How long the session may survive a temporary disconnection before
+		 * being torn down, in seconds; 0 means no persistence.
+		 */
 		public uint persist_timeout {
 			get;
 			construct;
@@ -2204,10 +4259,19 @@ namespace Frida {
 			this.device = device;
 		}
 
+		/**
+		 * Checks whether the session has been detached from the target.
+		 *
+		 * @return true if no longer attached
+		 */
 		public bool is_detached () {
 			return state != ATTACHED;
 		}
 
+		/**
+		 * Detaches from the target process, tearing down all scripts created
+		 * through this session.
+		 */
 		public async void detach (Cancellable? cancellable = null) throws IOError {
 			yield _do_close (APPLICATION_REQUESTED, CrashInfo.empty (), true, cancellable);
 		}
@@ -2226,6 +4290,10 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Resumes a session that was persisted across a disconnection,
+		 * reattaching to the target.
+		 */
 		public async void resume (Cancellable? cancellable = null) throws Error, IOError {
 			switch (state) {
 				case ATTACHED:
@@ -2285,6 +4353,10 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Enables child gating, so that children of the target process are held
+		 * suspended until explicitly resumed.
+		 */
 		public async void enable_child_gating (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -2305,6 +4377,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Disables child gating.
+		 */
 		public async void disable_child_gating (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -2325,6 +4400,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Creates a new script from JavaScript source.
+		 *
+		 * @param source the script's JavaScript source code
+		 * @param options script options such as name and runtime, or null
+		 * @return the new script, not yet loaded
+		 */
 		public async Script create_script (string source, ScriptOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -2363,6 +4445,14 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Creates a new script from a precompiled bytecode blob, as produced by
+		 * {@link Session.compile_script}.
+		 *
+		 * @param bytes the compiled script
+		 * @param options script options such as name and runtime, or null
+		 * @return the new script, not yet loaded
+		 */
 		public async Script create_script_from_bytes (Bytes bytes, ScriptOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -2402,6 +4492,14 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Compiles JavaScript source to a bytecode blob, which can later be
+		 * loaded with {@link Session.create_script_from_bytes}.
+		 *
+		 * @param source the script's JavaScript source code
+		 * @param options script options affecting compilation, or null
+		 * @return the compiled bytecode
+		 */
 		public async Bytes compile_script (string source, ScriptOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -2435,6 +4533,14 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Builds a heap snapshot by running the given script, so that scripts
+		 * created later can start from the captured state.
+		 *
+		 * @param embed_script JavaScript to run to set up the snapshot
+		 * @param options snapshot options, or null
+		 * @return the serialized snapshot
+		 */
 		public async Bytes snapshot_script (string embed_script, SnapshotOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -2468,6 +4574,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Sets up a peer-to-peer connection to the target, so that subsequent
+		 * traffic flows directly rather than through the device's host session.
+		 *
+		 * @param options peer connection options, such as STUN and relays, or
+		 *   null
+		 */
 		public async void setup_peer_connection (PeerOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
@@ -2839,6 +4952,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Joins a portal, making the target reachable through it.
+		 *
+		 * @param address the portal address to connect to
+		 * @param options portal options, such as a token or ACL, or null
+		 * @return a membership handle that can later leave the portal
+		 */
 		public async PortalMembership join_portal (string address, PortalOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
 			check_open ();
@@ -3114,8 +5234,21 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * A piece of JavaScript loaded into the target process, created through a
+	 * {@link Session}.
+	 */
 	public sealed class Script : Object {
+		/**
+		 * Emitted when the script has been unloaded and is no longer usable.
+		 */
 		public signal void destroyed ();
+		/**
+		 * Emitted when the script sends a message to the host.
+		 *
+		 * @param json the message as a JSON string
+		 * @param data binary data accompanying the message, if any
+		 */
 		public signal void message (string json, Bytes? data);
 
 		private AgentScriptId id;
@@ -3132,10 +5265,18 @@ namespace Frida {
 			this.session = session;
 		}
 
+		/**
+		 * Checks whether the script has been unloaded.
+		 *
+		 * @return true if the script is no longer loaded
+		 */
 		public bool is_destroyed () {
 			return close_request != null;
 		}
 
+		/**
+		 * Loads and starts running the script in the target process.
+		 */
 		public async void load (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -3156,6 +5297,33 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Interrupts any JavaScript currently executing in the script, leaving it
+		 * loaded and able to run again. Does nothing if nothing is executing.
+		 */
+		public async void interrupt (Cancellable? cancellable = null) throws Error, IOError {
+			check_open ();
+
+			try {
+				yield session.active_session.interrupt_script (id, cancellable);
+			} catch (GLib.Error e) {
+				throw_dbus_error (e);
+			}
+		}
+
+		public void interrupt_sync (Cancellable? cancellable = null) throws Error, IOError {
+			create<InterruptTask> ().execute (cancellable);
+		}
+
+		private class InterruptTask : ScriptTask<void> {
+			protected override async void perform_operation () throws Error, IOError {
+				yield parent.interrupt (cancellable);
+			}
+		}
+
+		/**
+		 * Unloads the script from the target process.
+		 */
 		public async void unload (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -3172,6 +5340,36 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Interrupts any JavaScript currently executing and unloads the script,
+		 * even if it is stuck in a long-running or infinite operation.
+		 */
+		public async void terminate (Cancellable? cancellable = null) throws Error, IOError {
+			check_open ();
+
+			try {
+				yield session.active_session.terminate_script (id, cancellable);
+
+				yield _do_close (false, cancellable);
+			} catch (GLib.Error e) {
+				throw_dbus_error (e);
+			}
+		}
+
+		public void terminate_sync (Cancellable? cancellable = null) throws Error, IOError {
+			create<TerminateTask> ().execute (cancellable);
+		}
+
+		private class TerminateTask : ScriptTask<void> {
+			protected override async void perform_operation () throws Error, IOError {
+				yield parent.terminate (cancellable);
+			}
+		}
+
+		/**
+		 * Eternalizes the script so it keeps running after the session is
+		 * detached, instead of being unloaded.
+		 */
 		public async void eternalize (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -3194,6 +5392,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Posts a message to the script, delivered to its `recv` handlers.
+		 *
+		 * @param json the message as a JSON string
+		 * @param data binary data to accompany the message, if any
+		 */
 		public void post (string json, Bytes? data = null) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -3215,6 +5419,12 @@ namespace Frida {
 			session._post_to_agent (AgentMessageKind.SCRIPT, id, json, data);
 		}
 
+		/**
+		 * Enables the JavaScript debugger for this script, listening for an
+		 * inspector client.
+		 *
+		 * @param port the TCP port to listen on, or 0 for the default
+		 */
 		public async void enable_debugger (uint16 port = 0, Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -3264,6 +5474,9 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Disables the JavaScript debugger for this script.
+		 */
 		public async void disable_debugger (Cancellable? cancellable = null) throws Error, IOError {
 			check_open ();
 
@@ -3351,6 +5564,9 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * A handle to a portal a session has joined via {@link Session.join_portal}.
+	 */
 	public sealed class PortalMembership : Object {
 		private uint id;
 		private Session session;
@@ -3362,6 +5578,9 @@ namespace Frida {
 			this.session = session;
 		}
 
+		/**
+		 * Leaves the portal, ending this membership.
+		 */
 		public async void terminate (Cancellable? cancellable = null) throws Error, IOError {
 			try {
 				yield session.active_session.leave_portal (PortalMembershipId (id), cancellable);
@@ -3392,9 +5611,24 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Injects shared libraries into processes, the lower-level primitive
+	 * underlying agent injection.
+	 */
 	public interface Injector : Object {
+		/**
+		 * Emitted when an injected library has been unloaded.
+		 *
+		 * @param id the injection ID returned when the library was injected
+		 */
 		public signal void uninjected (uint id);
 
+		/**
+		 * Creates an injector backed by a helper process, suitable for
+		 * injecting into other processes.
+		 *
+		 * @return the new injector
+		 */
 		public static Injector new () {
 #if HAVE_LOCAL_BACKEND
 #if WINDOWS
@@ -3423,6 +5657,12 @@ namespace Frida {
 #endif
 		}
 
+		/**
+		 * Creates an in-process injector, for injecting into the current
+		 * process.
+		 *
+		 * @return the new injector
+		 */
 		public static Injector new_inprocess () {
 #if HAVE_LOCAL_BACKEND
 #if WINDOWS
@@ -3451,6 +5691,9 @@ namespace Frida {
 #endif
 		}
 
+		/**
+		 * Closes the injector, releasing its resources.
+		 */
 		public abstract async void close (Cancellable? cancellable = null) throws IOError;
 
 		public void close_sync (Cancellable? cancellable = null) throws IOError {
@@ -3467,6 +5710,15 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Injects a shared library from a file into a process.
+		 *
+		 * @param pid the process ID to inject into
+		 * @param path path to the library
+		 * @param entrypoint name of the entrypoint function to call
+		 * @param data a string passed to the entrypoint
+		 * @return an injection ID, later matched by {@link Injector.uninjected}
+		 */
 		public abstract async uint inject_library_file (uint pid, string path, string entrypoint, string data,
 			Cancellable? cancellable = null) throws Error, IOError;
 
@@ -3491,6 +5743,15 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Injects a shared library from an in-memory blob into a process.
+		 *
+		 * @param pid the process ID to inject into
+		 * @param blob the library image
+		 * @param entrypoint name of the entrypoint function to call
+		 * @param data a string passed to the entrypoint
+		 * @return an injection ID, later matched by {@link Injector.uninjected}
+		 */
 		public abstract async uint inject_library_blob (uint pid, Bytes blob, string entrypoint, string data,
 			Cancellable? cancellable = null) throws Error, IOError;
 
@@ -3515,6 +5776,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Stops monitoring an injected library, so its unload is no longer
+		 * tracked.
+		 *
+		 * @param id the injection ID
+		 */
 		public abstract async void demonitor (uint id, Cancellable? cancellable = null) throws Error, IOError;
 
 		public void demonitor_sync (uint id, Cancellable? cancellable = null) throws Error, IOError {
@@ -3531,6 +5798,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Stops monitoring an injection and clones its state into a new
+		 * injection that inherits it.
+		 *
+		 * @param id the injection ID
+		 * @return the new injection ID
+		 */
 		public abstract async uint demonitor_and_clone_state (uint id, Cancellable? cancellable = null) throws Error, IOError;
 
 		public uint demonitor_and_clone_state_sync (uint id, Cancellable? cancellable = null) throws Error, IOError {
@@ -3547,6 +5821,13 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Recreates the thread used by an injection in the target process, for
+		 * example after the process has forked.
+		 *
+		 * @param pid the process ID
+		 * @param id the injection ID
+		 */
 		public abstract async void recreate_thread (uint pid, uint id, Cancellable? cancellable = null) throws Error, IOError;
 
 		public void recreate_thread_sync (uint pid, uint id, Cancellable? cancellable = null) throws Error, IOError {
@@ -3577,11 +5858,48 @@ namespace Frida {
 		}
 	}
 
+#if !HAVE_EMBEDDED_ASSETS
+	internal string helper_path;
+	internal string agent_path;
+#if COMPILER_BACKEND_INSTALLED_LIBRARY || COMPILER_BACKEND_INSTALLED_EXECUTABLE
+	internal string compiler_backend_path;
+#endif
+#if HAVE_INSTALLED_IDUND
+	internal string idund_path;
+#endif
+
+	public void _init_asset_paths () {
+		var location = AssetLocation.detect ();
+		helper_path = location.derive_asset_path ("<arch>", Config.FRIDA_HELPER_NAME);
+		agent_path = location.derive_asset_path ("<arch>", Config.FRIDA_AGENT_NAME);
+#if COMPILER_BACKEND_INSTALLED_LIBRARY || COMPILER_BACKEND_INSTALLED_EXECUTABLE
+		compiler_backend_path = location.derive_plugin_path (Config.FRIDA_COMPILER_BACKEND_NAME);
+#endif
+#if HAVE_INSTALLED_IDUND
+		idund_path = location.derive_plugin_path (Config.FRIDA_IDUND_NAME);
+#endif
+	}
+
+	public void _deinit_asset_paths () {
+		helper_path = null;
+		agent_path = null;
+#if COMPILER_BACKEND_INSTALLED_LIBRARY || COMPILER_BACKEND_INSTALLED_EXECUTABLE
+		compiler_backend_path = null;
+#endif
+#if HAVE_INSTALLED_IDUND
+		idund_path = null;
+#endif
+	}
+#endif
+
+#if HAVE_FRIDA_GLIB
 	private Mutex gc_mutex;
 	private uint gc_generation = 0;
 	private bool gc_scheduled = false;
+#endif
 
 	public void on_pending_garbage (void * data) {
+#if HAVE_FRIDA_GLIB
 		gc_mutex.lock ();
 		gc_generation++;
 		bool already_scheduled = gc_scheduled;
@@ -3607,5 +5925,6 @@ namespace Frida {
 
 			return repeat;
 		});
+#endif
 	}
 }

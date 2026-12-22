@@ -3,7 +3,9 @@
 #include "icon-helpers.h"
 
 #include <psapi.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
+#include <winternl.h>
 
 #define DRIVE_STRINGS_MAX_LENGTH     (512)
 
@@ -22,6 +24,7 @@ static void frida_collect_process_info (guint pid, FridaEnumerateProcessesOperat
 static gboolean frida_add_process_metadata (GHashTable * parameters, guint pid, HANDLE process, FridaEnumerateProcessesOperation * op);
 
 static gboolean frida_get_process_filename (HANDLE process, WCHAR * name, DWORD name_capacity);
+static GVariant * frida_query_process_argv (guint pid);
 static GVariant * frida_get_process_user (HANDLE process);
 static GVariant * frida_get_process_start_time (HANDLE process);
 
@@ -117,6 +120,8 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
 
   if (op->scope != FRIDA_SCOPE_MINIMAL)
   {
+    GVariant * argv;
+
     g_hash_table_insert (info.parameters, g_strdup ("path"),
         g_variant_ref_sink (g_variant_new_take_string (g_steal_pointer (&program_path))));
 
@@ -124,6 +129,10 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
 
     if (pid == op->frontmost_pid)
       g_hash_table_insert (info.parameters, g_strdup ("frontmost"), g_variant_ref_sink (g_variant_new_boolean (TRUE)));
+
+    argv = frida_query_process_argv (pid);
+    if (argv != NULL)
+      g_hash_table_insert (info.parameters, g_strdup ("argv"), g_variant_ref_sink (argv));
   }
 
   if (op->scope == FRIDA_SCOPE_FULL)
@@ -181,6 +190,54 @@ frida_temporary_directory_get_system_tmp (void)
   return g_strdup (g_get_tmp_dir ());
 }
 
+gpointer
+_frida_file_lock_open (const gchar * path, gboolean create, GError ** error)
+{
+  WCHAR * path_utf16;
+  HANDLE handle;
+  DWORD last_error;
+
+  path_utf16 = (WCHAR *) g_utf8_to_utf16 (path, -1, NULL, NULL, NULL);
+  handle = CreateFileW (path_utf16, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  last_error = GetLastError ();
+  g_free (path_utf16);
+
+  if (handle != INVALID_HANDLE_VALUE)
+    return handle;
+
+  if (last_error == ERROR_FILE_NOT_FOUND || last_error == ERROR_PATH_NOT_FOUND)
+    return NULL;
+
+  g_set_error (error,
+      FRIDA_ERROR,
+      FRIDA_ERROR_PERMISSION_DENIED,
+      "Unable to open %s: 0x%08lx",
+      path, last_error);
+  return NULL;
+}
+
+void
+_frida_file_lock_close (gpointer handle)
+{
+  CloseHandle (handle);
+}
+
+gboolean
+_frida_file_lock_acquire (gpointer handle, gboolean exclusive, gboolean wait, gboolean * busy)
+{
+  OVERLAPPED overlapped = { 0, };
+  DWORD flags;
+
+  flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+  *busy = FALSE;
+  if (LockFileEx (handle, flags, 0, 1, 0, &overlapped))
+    return TRUE;
+
+  *busy = GetLastError () == ERROR_LOCK_VIOLATION;
+  return FALSE;
+}
+
 static gboolean
 frida_add_process_metadata (GHashTable * parameters, guint pid, HANDLE process, FridaEnumerateProcessesOperation * op)
 {
@@ -213,7 +270,7 @@ frida_get_process_filename (HANDLE process, WCHAR * name, DWORD name_capacity)
 {
   gsize name_length;
   WCHAR drive_strings[DRIVE_STRINGS_MAX_LENGTH];
-  WCHAR *drive;
+  WCHAR * drive;
 
   if (GetProcessImageFileNameW (process, name, name_capacity) == 0)
     return FALSE;
@@ -252,6 +309,61 @@ frida_get_process_filename (HANDLE process, WCHAR * name, DWORD name_capacity)
   }
 
   return FALSE;
+}
+
+static GVariant *
+frida_query_process_argv (guint pid)
+{
+  GVariant * result = NULL;
+  HANDLE process;
+  HMODULE ntdll;
+  NTSTATUS (NTAPI * query_information_process) (HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+  PROCESS_BASIC_INFORMATION basic_info;
+  PEB peb;
+  RTL_USER_PROCESS_PARAMETERS parameters;
+  WCHAR * command_line = NULL;
+  WCHAR ** argv = NULL;
+  int argc, i;
+  GVariantBuilder builder;
+
+  process = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+  if (process == NULL)
+    goto beach;
+
+  ntdll = GetModuleHandleW (L"ntdll.dll");
+  query_information_process = (gpointer) GetProcAddress (ntdll, "NtQueryInformationProcess");
+
+  if (query_information_process (process, ProcessBasicInformation, &basic_info, sizeof (basic_info), NULL) != 0)
+    goto beach;
+
+  if (!ReadProcessMemory (process, basic_info.PebBaseAddress, &peb, sizeof (peb), NULL))
+    goto beach;
+
+  if (!ReadProcessMemory (process, peb.ProcessParameters, &parameters, sizeof (parameters), NULL))
+    goto beach;
+
+  command_line = g_malloc (parameters.CommandLine.Length + sizeof (WCHAR));
+  if (!ReadProcessMemory (process, parameters.CommandLine.Buffer, command_line, parameters.CommandLine.Length, NULL))
+    goto beach;
+  command_line[parameters.CommandLine.Length / sizeof (WCHAR)] = L'\0';
+
+  argv = CommandLineToArgvW (command_line, &argc);
+  if (argv == NULL)
+    goto beach;
+
+  g_variant_builder_init (&builder, G_VARIANT_TYPE ("as"));
+  for (i = 0; i != argc; i++)
+    g_variant_builder_add_value (&builder, g_variant_new_take_string (g_utf16_to_utf8 (argv[i], -1, NULL, NULL, NULL)));
+  result = g_variant_builder_end (&builder);
+
+beach:
+  if (argv != NULL)
+    LocalFree (argv);
+  g_free (command_line);
+  if (process != NULL)
+    CloseHandle (process);
+
+  return result;
 }
 
 static GVariant *

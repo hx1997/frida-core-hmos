@@ -290,6 +290,7 @@ namespace Frida {
 				"  gconstpointer data;\n" +
 				"  guint data_length1;\n" +
 				"  guint uncompressed_size;\n" +
+				"  const gchar * digest;\n" +
 				"};\n" +
 				"\n").printf (incguard_name, incguard_name, blob_ctype, blob_ctype, blob_ctype),
 				null);
@@ -339,6 +340,7 @@ namespace Frida {
 				var blob_identifier_by_index = new Gee.ArrayList<string> ();
 				var size_by_index = new Gee.ArrayList<uint64?> ();
 				var uncompressed_size_by_index = new Gee.ArrayList<uint64?> ();
+				var digest_by_index = new Gee.ArrayList<string> ();
 				int file_count = category.files.size;
 
 				foreach (ResourceFile input in category.files) {
@@ -354,14 +356,17 @@ namespace Frida {
 					identifier_by_index.add (identifier);
 					size_by_index.add (prepared_resource.size);
 					uncompressed_size_by_index.add (prepared_resource.uncompressed_size);
+					digest_by_index.add (compute_digest (prepared_resource.file));
 
 					string blob_identifier = "_" + namespace_cprefix + "_" + identifier;
 					blob_identifier_by_index.add (blob_identifier);
 
 					csource.put_string ("extern const char " + blob_identifier + "[];\n");
 
+					ImageKind image = image_kind (input.source);
+
 					if (toolchain == Toolchain.MICROSOFT) {
-						obj.write (blob_identifier, prepared_resource.file.read ());
+						obj.write (blob_identifier, prepared_resource.file.read (), image == NONE);
 					} else {
 						if (toolchain == Toolchain.APPLE) {
 							var allow_dead_strip_directive = ".subsections_via_symbols\n";
@@ -371,8 +376,7 @@ namespace Frida {
 						var align_for_generic_simd_compatibility = ".align 4\n";
 						var align_for_maximum_page_size_on_darwin = ".align 14\n";
 
-						var is_dylib = input.name.has_suffix (".dylib");
-						if (is_dylib)
+						if (image == MACHO)
 							asource.put_string (align_for_maximum_page_size_on_darwin);
 						else
 							asource.put_string (align_for_generic_simd_compatibility);
@@ -381,7 +385,7 @@ namespace Frida {
 						asource.put_string ("FRIDA_CSYM (" + blob_identifier + "):\n");
 						asource.put_string (".incbin " + quote (prepared_resource.file.get_path ()) + "\n");
 
-						if (!is_dylib)
+						if (image == NONE)
 							asource.put_string (".byte 0\n");
 					}
 				}
@@ -396,11 +400,13 @@ namespace Frida {
 					string blob_identifier = blob_identifier_by_index[file_index];
 					uint64 size = size_by_index[file_index];
 					uint64 uncompressed_size = uncompressed_size_by_index[file_index];
-					csource.put_string ("\n  { \"%s\", %s, %s, %s },".printf (
+					string digest = digest_by_index[file_index];
+					csource.put_string ("\n  { \"%s\", %s, %s, %s, \"%s\" },".printf (
 							filename,
 							blob_identifier,
 							size.to_string (),
-							uncompressed_size.to_string ()
+							uncompressed_size.to_string (),
+							digest
 						));
 				}
 				csource.put_string ("\n};\n\n");
@@ -449,6 +455,7 @@ namespace Frida {
 						"  needle.data = NULL;\n" +
 						"  needle.data_length1 = 0;\n" +
 						"  needle.uncompressed_size = 0;\n" +
+						"  needle.digest = NULL;\n" +
 						"\n" +
 						"  return bsearch (&needle, " + blob_list_identifier + ", G_N_ELEMENTS (" + blob_list_identifier + "), sizeof (" + blob_ctype + "), " + compare_func_identifier + ");\n" +
 						"}\n",
@@ -464,11 +471,13 @@ namespace Frida {
 				"		public unowned string name;\n" +
 				"		public unowned uint8[] data;\n" +
 				"		public uint uncompressed_size;\n" +
+				"		public unowned string digest;\n" +
 				"\n" +
-				"		public Blob (string name, uint8[] data, uint uncompressed_size) {\n" +
+				"		public Blob (string name, uint8[] data, uint uncompressed_size, string digest) {\n" +
 				"			this.name = name;\n" +
 				"			this.data = data;\n" +
 				"			this.uncompressed_size = uncompressed_size;\n" +
+				"			this.digest = digest;\n" +
 				"		}\n" +
 				"	}\n" +
 				"\n" +
@@ -541,6 +550,34 @@ namespace Frida {
 			}
 
 			return builder.str;
+		}
+
+		private static ImageKind image_kind (string path) throws Error {
+			var magic = new uint8[4];
+			size_t n;
+			var stream = File.new_for_commandline_arg (path).read ();
+			stream.read_all (magic, out n, null);
+			stream.close ();
+
+			if (n < magic.length)
+				return NONE;
+
+			if (magic[0] == 'M' && magic[1] == 'Z')
+				return PE;
+
+			if (magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F')
+				return ELF;
+
+			uint32 word = magic[0] | (magic[1] << 8) | (magic[2] << 16) | (magic[3] << 24);
+			if (word == 0xfeedfacf || word == 0xfeedface || word == 0xbebafeca)
+				return MACHO;
+
+			return NONE;
+		}
+
+		private static string compute_digest (File file) throws Error {
+			var mapped = new MappedFile (file.get_path (), false);
+			return Checksum.compute_for_bytes (SHA256, mapped.get_bytes ());
 		}
 
 		private static string quote (string path) {
@@ -628,6 +665,13 @@ namespace Frida {
 				this.name = name;
 				this.files = new Gee.ArrayList<ResourceFile> ();
 			}
+		}
+
+		private enum ImageKind {
+			NONE,
+			PE,
+			MACHO,
+			ELF
 		}
 
 		private class ResourceFile {
@@ -743,7 +787,7 @@ namespace Frida {
 				}
 			}
 
-			public void write (string name, InputStream data) throws Error {
+			public void write (string name, InputStream data, bool terminate) throws Error {
 				if (rdata_size % SECTION_DATA_ALIGNMENT != 0) {
 					var padding = new uint8[SECTION_DATA_ALIGNMENT - (rdata_size % SECTION_DATA_ALIGNMENT)];
 					stream.write_all (padding, null);
@@ -764,6 +808,13 @@ namespace Frida {
 					stream.write_all (buf, null);
 					rdata_size += bytes_read;
 					rdata_crc = Checksum.crc32 (buf, rdata_crc);
+				}
+
+				if (terminate) {
+					uint8 terminator[] = { 0 };
+					stream.write_all (terminator, null);
+					rdata_size += terminator.length;
+					rdata_crc = Checksum.crc32 (terminator, rdata_crc);
 				}
 			}
 

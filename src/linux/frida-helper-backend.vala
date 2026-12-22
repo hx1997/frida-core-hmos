@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class LinuxHelperBackend : Object, LinuxHelper {
 		public signal void idle ();
@@ -12,6 +14,7 @@ namespace Frida {
 		private Gee.Map<uint, ExecTransitionSession> exec_transitions = new Gee.HashMap<uint, ExecTransitionSession> ();
 		private Gee.Map<uint, AwaitExecTransitionTask> exec_waiters = new Gee.HashMap<uint, AwaitExecTransitionTask> ();
 		private Gee.Map<uint, PausedSyscallSession> paused_syscalls = new Gee.HashMap<uint, PausedSyscallSession> ();
+		private Gee.Map<uint, InjectSession> suspended_by_inject = new Gee.HashMap<uint, InjectSession> ();
 		private Gee.Map<uint, RemoteAgent> agents = new Gee.HashMap<uint, RemoteAgent> ();
 		private Gee.Map<uint, Source> agent_expiries = new Gee.HashMap<uint, Source> ();
 		private Gee.Map<uint, Gee.Queue<TaskEntry>> task_queues = new Gee.HashMap<uint, Gee.Queue<TaskEntry>> ();
@@ -29,28 +32,16 @@ namespace Frida {
 				p.close ();
 		}
 
-		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
+		public async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+				UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError {
 			if (!FileUtils.test (path, EXISTS))
 				throw new Error.EXECUTABLE_NOT_FOUND ("Unable to find executable at '%s'", path);
 
 			string[] argv = options.compute_argv (path);
 			string[] envp = options.compute_envp ();
 
-			StdioPipes? pipes = null;
-			FileDescriptor? stdin_read = null, stdin_write = null;
-			FileDescriptor? stdout_read = null, stdout_write = null;
-			FileDescriptor? stderr_read = null, stderr_write = null;
-			switch (options.stdio) {
-				case INHERIT:
-					break;
-				case PIPE: {
-					make_pty (out stdin_read, out stdin_write);
-					make_pty (out stdout_read, out stdout_write);
-					make_pty (out stderr_read, out stderr_write);
-					pipes = new StdioPipes (stdin_write, stdout_read, stderr_read);
-					break;
-				}
-			}
+			FileDescriptor? in_fd, out_fd, err_fd;
+			StdioPipes? pipes = make_stdio_pipes (options.stdio, true, out in_fd, null, out out_fd, null, out err_fd, null);
 
 			string? old_cwd = null;
 			if (options.cwd.length > 0) {
@@ -68,10 +59,14 @@ namespace Frida {
 				if (pid == 0) {
 					Posix.setsid ();
 
-					if (options.stdio == PIPE) {
-						Posix.dup2 (stdin_read.handle, 0);
-						Posix.dup2 (stdout_write.handle, 1);
-						Posix.dup2 (stderr_write.handle, 2);
+					if (stdin_stream != null) {
+						Posix.dup2 (stdin_stream.get_fd (), 0);
+						Posix.dup2 (stdout_stream.get_fd (), 1);
+						Posix.dup2 (stderr_stream.get_fd (), 2);
+					} else if (pipes != null) {
+						Posix.dup2 (in_fd.handle, 0);
+						Posix.dup2 (out_fd.handle, 1);
+						Posix.dup2 (err_fd.handle, 2);
 					}
 
 					if (_ptrace (TRACEME) == -1) {
@@ -232,15 +227,15 @@ namespace Frida {
 			}
 		}
 
-		public async void await_syscall (uint pid, LinuxSyscall mask, Cancellable? cancellable) throws Error, IOError {
+		public async void await_syscall (uint pid, LinuxSyscallMask mask, Cancellable? cancellable) throws Error, IOError {
 			yield perform<PausedSyscallSession> (new AwaitSyscallTask (this, mask), pid, cancellable);
 		}
 
 		private class AwaitSyscallTask : Object, Task<PausedSyscallSession> {
 			private weak LinuxHelperBackend backend;
-			private LinuxSyscall mask;
+			private LinuxSyscallMask mask;
 
-			public AwaitSyscallTask (LinuxHelperBackend backend, LinuxSyscall mask) {
+			public AwaitSyscallTask (LinuxHelperBackend backend, LinuxSyscallMask mask) {
 				this.backend = backend;
 				this.mask = mask;
 			}
@@ -289,6 +284,12 @@ namespace Frida {
 					return null;
 				}
 
+				InjectSession inject_session;
+				if (backend.suspended_by_inject.unset (pid, out inject_session)) {
+					inject_session.close ();
+					return null;
+				}
+
 				SpawnedProcess? p = backend.spawned_processes[pid];
 				if (p != null) {
 					p.resume ();
@@ -324,10 +325,35 @@ namespace Frida {
 				PausedSyscallSession? pss = backend.paused_syscalls[pid];
 				if (pss != null)
 					yield pss.interrupt (cancellable);
-				var session = yield InjectSession.open (pid, cancellable);
-				RemoteAgent agent = yield session.inject (spec, cancellable);
+
+				if (KernelInjectSession.is_available ()) {
+					var session = yield KernelInjectSession.open (pid, cancellable);
+					return yield session.inject (spec, cancellable);
+				}
+
+				try {
+					var session = yield InjectSession.open (pid, cancellable);
+					RemoteAgent agent = yield session.inject (spec, cancellable);
+					if (session.was_group_stopped)
+						backend.suspended_by_inject[pid] = session;
+					else
+						close_unless_gone (session);
+					return agent;
+				} catch (Error e) {
+					if (!(e is Error.PERMISSION_DENIED) || !ProcMemInjectSession.is_available ())
+						throw e;
+					var session = yield ProcMemInjectSession.open (pid, cancellable);
+					return yield session.inject (spec, cancellable);
+				}
+			}
+		}
+
+		private static void close_unless_gone (SeizeSession session) throws Error {
+			try {
 				session.close ();
-				return agent;
+			} catch (Error e) {
+				if (!(e is Error.PROCESS_NOT_FOUND))
+					throw e;
 			}
 		}
 
@@ -403,6 +429,12 @@ namespace Frida {
 			}
 
 			public async RemoteAgent run (uint pid, Cancellable? cancellable) throws Error, IOError {
+				if (KernelInjectSession.is_available ()) {
+					var session = yield KernelInjectSession.open (pid, cancellable);
+					yield session.deallocate (agent.bootstrap_result, cancellable);
+					return agent;
+				}
+
 				var session = yield CleanupSession.open (pid, cancellable);
 				yield session.deallocate (agent.bootstrap_result, cancellable);
 				session.close ();
@@ -637,9 +669,9 @@ namespace Frida {
 			monitor ();
 
 			if (pipes != null) {
-				stdin_stream = new UnixOutputStream (pipes.input.handle, false);
-				process_next_output_from.begin (new UnixInputStream (pipes.output.handle, false), 1);
-				process_next_output_from.begin (new UnixInputStream (pipes.error.handle, false), 2);
+				stdin_stream = pipes.input;
+				process_next_output_from.begin (pipes.output, 1);
+				process_next_output_from.begin (pipes.error, 2);
 			}
 		}
 
@@ -703,37 +735,6 @@ namespace Frida {
 		}
 	}
 
-	private sealed class StdioPipes : Object {
-		public FileDescriptor input {
-			get;
-			construct;
-		}
-
-		public FileDescriptor output {
-			get;
-			construct;
-		}
-
-		public FileDescriptor error {
-			get;
-			construct;
-		}
-
-		public StdioPipes (FileDescriptor input, FileDescriptor output, FileDescriptor error) {
-			Object (input: input, output: output, error: error);
-		}
-
-		construct {
-			try {
-				Unix.set_fd_nonblocking (input.handle, true);
-				Unix.set_fd_nonblocking (output.handle, true);
-				Unix.set_fd_nonblocking (error.handle, true);
-			} catch (GLib.Error e) {
-				assert_not_reached ();
-			}
-		}
-	}
-
 	private sealed class ExecTransitionSession : SeizeSession {
 		private ExecTransitionSession (uint pid) {
 			Object (pid: pid, on_init: SeizeSession.InitBehavior.CONTINUE);
@@ -782,28 +783,41 @@ namespace Frida {
 			return session;
 		}
 
-		public async void wait_for_syscall (LinuxSyscall mask, Cancellable? cancellable) throws Error, IOError {
+		public async void wait_for_syscall (LinuxSyscallMask mask, Cancellable? cancellable) throws Error, IOError {
 			bool on_syscall_entry = true;
 			int pending_signal = 0;
-			do {
+			while (state != SATISFIED) {
 				ptrace (SYSCALL, tid, null, (void *) pending_signal);
 				pending_signal = 0;
 
-				Posix.Signal sig = yield wait_for_next_signal (cancellable);
-				if (sig != (TRAP | 0x80)) {
-					on_syscall_entry = !on_syscall_entry;
-					pending_signal = sig;
+				var wr = yield ChildProcess.wait_for_next_stop (tid, cancellable);
+				wr.check_stopped ();
+
+				if (PtraceStatus.is_event_stop (wr)) {
+					if (PtraceStatus.parse_event (wr) == PtraceEvent.EXEC)
+						on_syscall_entry = true;
+
 					continue;
 				}
 
-				if (on_syscall_entry) {
-					get_regs (&saved_regs);
-					if (_syscall_satisfies (get_syscall_id (saved_regs), mask))
-						state = SATISFIED;
+				if (PtraceStatus.is_syscall_stop (wr)) {
+					if (on_syscall_entry) {
+						get_regs (&saved_regs);
+						var id = get_syscall_id (saved_regs);
+
+						if (_syscall_satisfies (id, mask))
+							state = SATISFIED;
+					}
+
+					on_syscall_entry = !on_syscall_entry;
+					continue;
 				}
 
-				on_syscall_entry = !on_syscall_entry;
-			} while (state != SATISFIED);
+				if (PtraceStatus.should_deliver_to_tracee (wr))
+					pending_signal = wr.stop_signal;
+				else
+					pending_signal = 0;
+			}
 		}
 
 		public async void interrupt (Cancellable? cancellable) throws Error, IOError {
@@ -844,23 +858,23 @@ namespace Frida {
 	private const uint64 SOCK_CLOEXEC = 0x80000;
 
 	private sealed class InjectSession : SeizeSession {
-		private static ProcMapsSoEntry local_libc;
+		private static ProcMapsSnapshot.Mapping local_libc;
 		private static uint64 mmap_offset;
 		private static uint64 munmap_offset;
 
 		private static string fallback_ld;
 		private static string fallback_libc;
 
-		private static ProcMapsSoEntry? local_android_ld;
+		private static ProcMapsSnapshot.Mapping? local_android_ld;
 
 		static construct {
 			var libc = Gum.Process.get_libc_module ();
 			uint local_pid = Posix.getpid ();
-			local_libc = ProcMapsSoEntry.find_by_path (local_pid, libc.path);
+			var local_maps = ProcMapsSnapshot.from_pid (local_pid);
+			local_libc = local_maps.find_module_by_path (libc.path);
 			assert (local_libc != null);
-                        stdout.printf("local mmap %p, local libc 0x%llx\n", (void*)libc.find_export_by_name ("mmap"), local_libc.base_address);
-			mmap_offset = (uint64) (uintptr) libc.find_export_by_name ("mmap") - local_libc.base_address;
-			munmap_offset = (uint64) (uintptr) libc.find_export_by_name ("munmap") - local_libc.base_address;
+			mmap_offset = (uint64) (uintptr) libc.find_export_by_name ("mmap") - local_libc.start;
+			munmap_offset = (uint64) (uintptr) libc.find_export_by_name ("munmap") - local_libc.start;
 
 			try {
 				var program = new Gum.ElfModule.from_file ("/proc/self/exe");
@@ -878,7 +892,7 @@ namespace Frida {
 			}
 
 #if ANDROID
-			local_android_ld = ProcMapsSoEntry.find_by_path (local_pid, fallback_ld);
+			local_android_ld = local_maps.find_module_by_path (fallback_ld);
 #endif
 		}
 
@@ -916,6 +930,9 @@ namespace Frida {
 				loader_ctx.agent_data = (string *) (loader_base + loader_layout.agent_data_offset);
 				loader_ctx.fallback_address = (string *) (loader_base + loader_layout.fallback_address_offset);
 				loader_ctx.libc = (HelperLibcApi *) (loader_base + loader_layout.libc_api_offset);
+#if HAVE_MAPPER
+				loader_ctx.agent_mapped = 1;
+#endif
 				write_memory (loader_base + loader_layout.ctx_offset, (uint8[]) &loader_ctx);
 				write_memory (loader_base + loader_layout.libc_api_offset, (uint8[]) &bootstrap_result.libc);
 				write_memory_string (loader_base + loader_layout.agent_entrypoint_offset, spec.entrypoint);
@@ -1152,25 +1169,24 @@ namespace Frida {
 			uint64 allocation_base = 0;
 			size_t allocation_size = size_t.max (bootstrapper_size, loader_size) + stack_size;
 
+			var remote_maps = ProcMapsSnapshot.from_pid (pid);
+			var remote_libc = remote_maps.find_module_by_path (local_libc.path);
 			uint64 remote_mmap = 0;
 			uint64 remote_munmap = 0;
-			ProcMapsSoEntry? remote_libc = ProcMapsSoEntry.find_by_path (pid, local_libc.path);
-                        stdout.printf("pid %u local_libc %s\n", pid, local_libc.path);
 #if ANDROID
-			bool same_libc = false;
-			if (remote_libc != null) {
-				bool same_device = remote_libc.identity.split (":")[0] == local_libc.identity.split (":")[0];
-				bool same_inode = remote_libc.identity.split (" ")[1] == local_libc.identity.split (" ")[1];
-				bool same_path = remote_libc.path == local_libc.path;
-				same_libc = same_device && same_inode && same_path;
-			}
+			bool same_libc = remote_libc != null
+					&& remote_libc.device.major == local_libc.device.major
+					&& remote_libc.inode == local_libc.inode
+					&& remote_libc.path == local_libc.path;
 #else
-			bool same_libc = remote_libc != null && remote_libc.identity == local_libc.identity;
+			bool same_libc = remote_libc != null
+					&& remote_libc.device.equals (local_libc.device)
+					&& remote_libc.inode == local_libc.inode
+					&& remote_libc.path == local_libc.path;
 #endif
 			if (same_libc) {
-                                stdout.printf("remote_libc base 0x%llx, mmap_offset 0x%llx", remote_libc.base_address, mmap_offset);
-				remote_mmap = remote_libc.base_address + mmap_offset;
-				remote_munmap = remote_libc.base_address + munmap_offset;
+				remote_mmap = remote_libc.start + mmap_offset;
+				remote_munmap = remote_libc.start + munmap_offset;
 			}
 
 			if (remote_mmap != 0) {
@@ -1268,8 +1284,12 @@ namespace Frida {
 					result.context.libc = &result.libc;
 
 					if (result.context.rtld_flavor == ANDROID && result.libc.dlopen == null) {
-						ProcMapsSoEntry? remote_ld = ProcMapsSoEntry.find_by_address (pid, (uintptr) result.context.rtld_base);
-						bool same_ld = remote_ld != null && local_android_ld != null && remote_ld.identity == local_android_ld.identity;
+						if (restart_after_libc_load)
+							remote_maps = ProcMapsSnapshot.from_pid (pid);
+						var remote_ld = remote_maps.find_mapping ((uintptr) result.context.rtld_base);
+						bool same_ld = remote_ld != null && local_android_ld != null
+							&& remote_ld.device.equals (local_android_ld.device)
+							&& remote_ld.inode == local_android_ld.inode;
 						if (!same_ld)
 							throw new Error.NOT_SUPPORTED ("Unable to locate Android dynamic linker; please file a bug");
 						result.libc.dlopen = rebase_pointer ((uintptr) dlopen, local_android_ld, remote_ld);
@@ -1318,9 +1338,9 @@ namespace Frida {
 			}
 		}
 
-		private static void * rebase_pointer (uintptr local_ptr, ProcMapsSoEntry local_module, ProcMapsSoEntry remote_module) {
-			var offset = local_ptr - local_module.base_address;
-			return (void *) (remote_module.base_address + offset);
+		private static void * rebase_pointer (uintptr local_ptr, ProcMapsSnapshot.Mapping local, ProcMapsSnapshot.Mapping remote) {
+			var offset = local_ptr - local.start;
+			return (void *) (remote.start + offset);
 		}
 
 		private static string make_fallback_address () {
@@ -1351,7 +1371,7 @@ namespace Frida {
 
 				do_establish_connection.begin (connection, launch, spec, bres, agent_ctrl, promise, cancellable);
 			} else {
-				var server_address = new UnixSocketAddress.with_type (fallback_address, -1, UnixSocketAddressType.ABSTRACT);
+				var server_address = new UnixSocketAddress.with_type (fallback_address.to_utf8 (), UnixSocketAddressType.ABSTRACT);
 
 				Socket server_socket;
 				try {
@@ -1595,6 +1615,7 @@ namespace Frida {
 
 		public UnixConnection? _agent_ctrl;
 		private FileDescriptor? agent_ctrlfd_for_peer;
+		private MappedAgent? mapped_agent;
 
 		private Promise<bool>? start_request = new Promise<bool> ();
 		private Promise<bool> cancel_request = new Promise<bool> ();
@@ -1635,18 +1656,21 @@ namespace Frida {
 		internal static async RemoteAgent start (LoaderLaunch launch, InjectSpec spec, uint pid, BootstrapResult bres,
 				UnixConnection frida_ctrl, UnixConnection? agent_ctrl, Cancellable? cancellable) throws Error, IOError {
 			var agent = new RemoteAgent (pid, spec, bres, frida_ctrl, agent_ctrl);
+#if HAVE_MAPPER
+			if (launch == FROM_SCRATCH)
+				agent.mapped_agent = new MappedAgent (pid, spec.library_so);
+#endif
 
 			try {
-				var io_priority = Priority.DEFAULT;
-
 				if (launch == FROM_SCRATCH)
 					frida_ctrl.send_fd (spec.library_so.get_fd (), cancellable);
 
-				if (agent.agent_ctrlfd_for_peer != null) {
-					frida_ctrl.send_fd (agent.agent_ctrlfd_for_peer.handle, cancellable);
-					agent.agent_ctrlfd_for_peer = null;
+				if (agent.mapped_agent != null) {
+					size_t bytes_written;
+					yield frida_ctrl.get_output_stream ().write_all_async (agent.mapped_agent.make_request ().get_data (),
+						Priority.DEFAULT, cancellable, out bytes_written);
 				} else {
-					yield frida_ctrl.get_output_stream ().write_async ({ 0 }, io_priority, cancellable);
+					yield agent.send_agent_ctrlfd (cancellable);
 				}
 			} catch (GLib.Error e) {
 				if (e is IOError.CANCELLED)
@@ -1694,6 +1718,22 @@ namespace Frida {
 
 							break;
 						}
+						case RESERVED: {
+							var m = HelperReservedMessage ();
+							yield input.read_all_async ((uint8[]) &m, io_priority, io_cancellable, out n);
+							if (n == 0)
+								break;
+
+							try {
+								yield send_mapped_agent (m.base_address);
+							} catch (Error e) {
+								pending_start_error = e;
+								done = true;
+								yield frida_ctrl.close_async (io_priority, io_cancellable);
+							}
+
+							break;
+						}
 						case READY: {
 							if (start_request != null) {
 								start_request.resolve (true);
@@ -1713,7 +1753,8 @@ namespace Frida {
 							break;
 						}
 						case ERROR_DLOPEN:
-						case ERROR_DLSYM: {
+						case ERROR_DLSYM:
+						case ERROR_MAP: {
 							uint16 length = 0;
 							yield input.read_all_async ((uint8[]) &length, io_priority, io_cancellable, out n);
 							if (n == 0)
@@ -1764,6 +1805,31 @@ namespace Frida {
 			}
 
 			cancel_request.resolve (true);
+		}
+
+		private async void send_mapped_agent (uint64 base_address) throws Error, IOError {
+			Bytes plan = mapped_agent.map (base_address, inject_spec.entrypoint);
+			mapped_agent = null;
+
+			try {
+				size_t bytes_written;
+				yield frida_ctrl.get_output_stream ().write_all_async (plan.get_data (), Priority.DEFAULT, io_cancellable,
+					out bytes_written);
+				yield send_agent_ctrlfd (io_cancellable);
+			} catch (GLib.Error e) {
+				if (e is IOError.CANCELLED)
+					throw (IOError) e;
+				throw new Error.TRANSPORT ("%s", e.message);
+			}
+		}
+
+		private async void send_agent_ctrlfd (Cancellable? cancellable) throws GLib.Error {
+			if (agent_ctrlfd_for_peer != null) {
+				frida_ctrl.send_fd (agent_ctrlfd_for_peer.handle, cancellable);
+				agent_ctrlfd_for_peer = null;
+			} else {
+				yield frida_ctrl.get_output_stream ().write_async ({ 0 }, Priority.DEFAULT, cancellable);
+			}
 		}
 
 		public async void demonitor (Cancellable? cancellable) {
@@ -1832,6 +1898,40 @@ namespace Frida {
 		void * worker;
 		void * agent_handle;
 		void * agent_entrypoint_impl;
+
+		int agent_mapped;
+		void * agent_destructor;
+		void * agent_base;
+		size_t agent_size;
+	}
+
+	protected struct HelperMappedAgentRequest {
+		uint64 size;
+		uint32 dependency_count;
+		uint32 padding;
+	}
+
+	protected struct HelperMappedAgent {
+		uint64 constructor;
+		uint64 destructor;
+		uint64 entrypoint;
+		uint32 op_count;
+		uint32 padding;
+	}
+
+	protected struct HelperMappedAgentOp {
+		HelperMappedAgentOpType type;
+		int prot;
+		uint64 address;
+		uint64 size;
+		uint64 offset;
+	}
+
+	protected enum HelperMappedAgentOpType {
+		WRITE,
+		MAP,
+		PROTECT,
+		MARK_CODE,
 	}
 
 	protected struct HelperLibcApi {
@@ -1860,15 +1960,21 @@ namespace Frida {
 
 	protected enum HelperMessageType {
 		HELLO,
+		RESERVED,
 		READY,
 		ACK,
 		BYE,
 		ERROR_DLOPEN,
-		ERROR_DLSYM
+		ERROR_DLSYM,
+		ERROR_MAP
 	}
 
 	protected struct HelperHelloMessage {
 		uint thread_id;
+	}
+
+	protected struct HelperReservedMessage {
+		uint64 base_address;
 	}
 
 	protected struct HelperByeMessage {
@@ -1916,6 +2022,11 @@ namespace Frida {
 			}
 		}
 
+		public bool was_group_stopped {
+			get;
+			private set;
+		}
+
 		public enum InitBehavior {
 			INTERRUPT,
 			CONTINUE
@@ -1960,7 +2071,12 @@ namespace Frida {
 		}
 
 		private async bool init_async (int io_priority, Cancellable? cancellable) throws Error, IOError {
+			if (on_init == INTERRUPT && query_frozen (pid))
+				throw new Error.INVALID_OPERATION ("Unable to attach to process frozen by the cgroup freezer");
+
 			PtraceOptions options = PtraceOptions.TRACESYSGOOD | PtraceOptions.TRACEEXEC;
+
+			bool was_stopped = seize_supported && query_process_state (tid) == 'T';
 
 			PtraceRequest req;
 			long res;
@@ -1977,7 +2093,11 @@ namespace Frida {
 				case INTERRUPT: {
 					bool maybe_already_attached = res == -1 && errsv == Posix.EPERM;
 					if (maybe_already_attached) {
-						get_regs (&saved_regs);
+						try {
+							get_regs (&saved_regs);
+						} catch (Error e) {
+							throw new Error.PERMISSION_DENIED ("Process is traced by another process");
+						}
 
 						attach_state = ALREADY_ATTACHED;
 					} else {
@@ -1987,8 +2107,14 @@ namespace Frida {
 						attach_state = ATTACHED;
 
 						if (seize_supported) {
-							ptrace (INTERRUPT, tid);
-							yield wait_for_signal (TRAP, cancellable);
+							if (was_stopped) {
+								was_group_stopped = true;
+								yield wait_for_next_stop (cancellable);
+								Posix.kill ((Posix.pid_t) pid, Posix.Signal.CONT);
+							} else {
+								ptrace (INTERRUPT, tid);
+								yield wait_for_signal (TRAP, cancellable);
+							}
 						} else {
 							yield wait_for_signal (STOP, cancellable);
 							ptrace (SETOPTIONS, tid, null, (void *) options);
@@ -2015,6 +2141,41 @@ namespace Frida {
 			}
 
 			return true;
+		}
+
+		private static bool query_frozen (uint pid) {
+			try {
+				string cgroup;
+				FileUtils.get_contents ("/proc/%u/cgroup".printf (pid), out cgroup);
+
+				string? unified_path = null;
+				foreach (unowned string line in cgroup.split ("\n")) {
+					if (line.has_prefix ("0::")) {
+						unified_path = line.substring (3);
+						break;
+					}
+				}
+				if (unified_path == null)
+					return false;
+
+				string events;
+				FileUtils.get_contents ("/sys/fs/cgroup%s/cgroup.events".printf (unified_path), out events);
+				return "frozen 1" in events.split ("\n");
+			} catch (FileError e) {
+			}
+			return false;
+		}
+
+		private static char query_process_state (uint tid) {
+			try {
+				string stat;
+				FileUtils.get_contents ("/proc/%u/stat".printf (tid), out stat);
+				int paren_end = stat.last_index_of_char (')');
+				if (paren_end != -1 && paren_end + 2 < stat.length)
+					return stat[paren_end + 2];
+			} catch (FileError e) {
+			}
+			return '?';
 		}
 
 		public void close () throws Error {
@@ -2054,6 +2215,20 @@ namespace Frida {
 
 		public void resume () throws Error {
 			ptrace (CONT, tid);
+		}
+
+		public async void restore_saved_registers () {
+			try {
+				set_regs (saved_regs);
+				return;
+			} catch (Error e) {
+			}
+
+			try {
+				yield suspend (null);
+				set_regs (saved_regs);
+			} catch (GLib.Error e) {
+			}
 		}
 
 		public void step () throws Error {
@@ -2133,6 +2308,10 @@ namespace Frida {
 			return yield ChildProcess.wait_for_next_signal (tid, cancellable);
 		}
 
+		public async WaitResult wait_for_next_stop (Cancellable? cancellable) throws Error, IOError {
+			return yield ChildProcess.wait_for_next_stop (tid, cancellable);
+		}
+
 		public void get_regs (GPRegs * regs) throws Error {
 #if !MIPS
 			if (regset_supported) {
@@ -2203,7 +2382,6 @@ namespace Frida {
 
 		public async uint64 allocate_memory (uint64 mmap_impl, size_t size, int prot, Cancellable? cancellable)
 				throws Error, IOError {
-                        stdout.printf("mmap: %llx\n", mmap_impl);
 			var builder = new RemoteCallBuilder (mmap_impl, saved_regs);
 			builder
 				.add_argument (0)
@@ -2213,10 +2391,8 @@ namespace Frida {
 				.add_argument (~0)
 				.add_argument (0);
 			RemoteCall call = builder.build (this);
-                        stdout.printf("size=0x%lx, prot=0x%x\n", size, prot);
 
 			RemoteCallResult res = yield call.execute (cancellable);
-                        stdout.printf("stop signal=%d\n", res.stop_signal);
 
 			if (res.status != COMPLETED)
 				throw new Error.NOT_SUPPORTED ("Unexpected crash while trying to allocate memory");
@@ -2328,8 +2504,8 @@ namespace Frida {
 				[CCode (array_length_type = "unsigned long")]
 				Posix.iovector[] remote_iov,
 				ulong flags) {
-			return Linux.syscall (SysCall.process_vm_readv, pid, local_iov, local_iov.length, remote_iov, remote_iov.length,
-				flags);
+			return Linux.syscall (LinuxSyscall.PROCESS_VM_READV, pid, local_iov, local_iov.length, remote_iov,
+				remote_iov.length, flags);
 		}
 
 		private static ssize_t process_vm_writev_impl (uint pid,
@@ -2338,8 +2514,8 @@ namespace Frida {
 				[CCode (array_length_type = "unsigned long")]
 				Posix.iovector[] remote_iov,
 				ulong flags) {
-			return Linux.syscall (SysCall.process_vm_writev, pid, local_iov, local_iov.length, remote_iov, remote_iov.length,
-				flags);
+			return Linux.syscall (LinuxSyscall.PROCESS_VM_WRITEV, pid, local_iov, local_iov.length, remote_iov,
+				remote_iov.length, flags);
 		}
 	}
 
@@ -2367,7 +2543,7 @@ namespace Frida {
 
 			Gum.Linux.enumerate_ranges ((Posix.pid_t) session.pid, READ | EXECUTE, d => {
 				unowned Gum.FileMapping? file = d.file;
-				if (file != null && file.path.has_prefix ("memfd:"))
+				if (file != null && file.path.has_prefix ("/memfd:"))
 					return true;
 				if (d.range.size >= code.length) {
 					code_start = d.range.base_address + d.range.size - round_size_to_page_size (code.length);
@@ -2692,22 +2868,16 @@ namespace Frida {
 			int sig = -1;
 			var result_regs = GPRegs ();
 			session.set_regs (regs);
-			bool restored = false;
 			try {
 				session.resume ();
 				sig = yield session.wait_for_signals ({ SEGV, STOP }, cancellable);
 
 				session.get_regs (&result_regs);
 
-				restored = true;
 				session.set_regs (session.saved_registers);
-			} finally {
-				if (!restored) {
-					try {
-						session.set_regs (session.saved_registers);
-					} catch (Error e) {
-					}
-				}
+			} catch (GLib.Error e) {
+				yield session.restore_saved_registers ();
+				throw_api_error (e);
 			}
 
 			RemoteCallStatus status = (result_regs.program_counter == DUMMY_RETURN_ADDRESS)
@@ -3138,316 +3308,90 @@ namespace Frida {
 
 	namespace ChildProcess {
 		private async void wait_for_early_signal (uint pid, Posix.Signal sig, Cancellable? cancellable) throws Error, IOError {
-			while (true) {
-				Posix.Signal next_signal = yield wait_for_next_signal (pid, cancellable);
-				if (next_signal == sig)
-					return;
-
-				ptrace (CONT, pid);
-			}
+			yield wait_for_signals_common (pid, { sig }, suppress_unmatched, cancellable);
 		}
 
 		private async void wait_for_signal (uint pid, Posix.Signal sig, Cancellable? cancellable) throws Error, IOError {
 			yield wait_for_signals (pid, { sig }, cancellable);
 		}
 
-		private async Posix.Signal wait_for_signals (uint pid, Posix.Signal[] sigs, Cancellable? cancellable) throws Error, IOError {
-			while (true) {
-				Posix.Signal next_signal = yield wait_for_next_signal (pid, cancellable);
-				if (next_signal in sigs)
-					return next_signal;
+		private async Posix.Signal wait_for_signals (uint pid, Posix.Signal[] sigs, Cancellable? cancellable)
+				throws Error, IOError {
+			return yield wait_for_signals_common (pid, sigs, pass_through_unmatched, cancellable);
+		}
 
-				ptrace (CONT, pid, null, (void *) next_signal);
+		private async Posix.Signal wait_for_signals_common (uint pid, Posix.Signal[] sigs, UnmatchedStopHandler on_unmatched,
+				Cancellable? cancellable) throws Error, IOError {
+			while (true) {
+				var wr = yield wait_for_next_stop (pid, cancellable);
+				wr.check_stopped ();
+
+				if (wr.stop_signal in sigs)
+					return wr.stop_signal;
+
+				if (!PtraceStatus.should_deliver_to_tracee (wr)) {
+					ptrace (CONT, pid);
+					continue;
+				}
+
+				on_unmatched (pid, wr);
 			}
+		}
+
+		private delegate void UnmatchedStopHandler (uint pid, WaitResult wr) throws Error;
+
+		private static void pass_through_unmatched (uint pid, WaitResult wr) throws Error {
+			ptrace (CONT, pid, null, (void *) wr.stop_signal);
+		}
+
+		private static void suppress_unmatched (uint pid, WaitResult wr) throws Error {
+			ptrace (CONT, pid);
 		}
 
 		private async Posix.Signal wait_for_next_signal (uint pid, Cancellable? cancellable) throws Error, IOError {
-			var main_context = MainContext.get_thread_default ();
-
-			bool timed_out = false;
-			var timeout_source = new TimeoutSource.seconds (5);
-			timeout_source.set_callback (() => {
-				timed_out = true;
-				return Source.REMOVE;
-			});
-			timeout_source.attach (main_context);
-
-			int status = 0;
-			uint[] delays = { 0, 1, 2, 5, 10, 20, 50, 250 };
-			try {
-				for (uint i = 0; !timed_out && !cancellable.set_error_if_cancelled (); i++) {
-					int res = Posix.waitpid ((Posix.pid_t) pid, out status, Posix.WNOHANG);
-					if (res == -1)
-						throw new Error.NOT_SUPPORTED ("Unable to wait for next signal: %s", strerror (errno));
-					if (res != 0)
-						break;
-
-					uint delay_ms = (i < delays.length) ? delays[i] : delays[delays.length - 1];
-					var delay_source = new TimeoutSource (delay_ms);
-					delay_source.set_callback (wait_for_next_signal.callback);
-					delay_source.attach (main_context);
-
-					var cancel_source = new CancellableSource (cancellable);
-					cancel_source.set_callback (wait_for_next_signal.callback);
-					cancel_source.attach (main_context);
-
-					yield;
-
-					cancel_source.destroy ();
-					delay_source.destroy ();
-				}
-			} finally {
-				timeout_source.destroy ();
-			}
-
-			if (timed_out)
-				throw new Error.TIMED_OUT ("Unexpectedly timed out while waiting for signal from process with PID %u", pid);
-
-			if (PosixStatus.is_exit (status)) {
-				throw new Error.NOT_SUPPORTED ("Target exited with status %u",
-					PosixStatus.parse_exit_status (status));
-			}
-
-			if (PosixStatus.is_signaled (status)) {
-				throw new Error.NOT_SUPPORTED ("Target terminated with signal %u",
-					PosixStatus.parse_termination_signal (status));
-			}
-
-			if (!PosixStatus.is_stopped (status))
-				throw new Error.NOT_SUPPORTED ("Unexpected status: 0x%08x", status);
-			return PosixStatus.parse_stop_signal (status);
+			var wr = yield wait_for_next_stop (pid, cancellable);
+			wr.check_stopped ();
+			return wr.stop_signal;
 		}
 	}
 
-	namespace PosixStatus {
-		[CCode (cname = "WIFEXITED", cheader_filename = "sys/wait.h")]
-		private extern bool is_exit (int status);
+	namespace PtraceStatus {
+		private bool should_deliver_to_tracee (WaitResult wr) {
+			return wr.kind == STOPPED && !is_syscall_stop (wr) && !is_event_stop (wr)
+				&& wr.stop_signal != Posix.Signal.TRAP;
+		}
 
-		[CCode (cname = "WIFSIGNALED", cheader_filename = "sys/wait.h")]
-		private extern bool is_signaled (int status);
+		private bool is_event_stop (WaitResult wr) {
+			return wr.kind == STOPPED && wr.stop_signal == Posix.Signal.TRAP && parse_event (wr) != NONE;
+		}
 
-		[CCode (cname = "WIFSTOPPED", cheader_filename = "sys/wait.h")]
-		private extern bool is_stopped (int status);
+		private bool is_syscall_stop (WaitResult wr) {
+			return wr.kind == STOPPED && wr.stop_signal == (Posix.Signal.TRAP | 0x80) && parse_event (wr) == NONE;
+		}
 
-		[CCode (cname = "WEXITSTATUS", cheader_filename = "sys/wait.h")]
-		private extern uint parse_exit_status (int status);
+		private PtraceEvent parse_event (WaitResult wr) {
+			if (wr.kind != STOPPED)
+				return PtraceEvent.NONE;
+			return (PtraceEvent) (((uint) wr.status) >> 16);
+		}
+	}
 
-		[CCode (cname = "WTERMSIG", cheader_filename = "sys/wait.h")]
-		private extern Posix.Signal parse_termination_signal (int status);
-
-		[CCode (cname = "WSTOPSIG", cheader_filename = "sys/wait.h")]
-		private extern Posix.Signal parse_stop_signal (int status);
+	public enum PtraceEvent {
+		NONE,
+		FORK,
+		VFORK,
+		CLONE,
+		EXEC,
+		VFORK_DONE,
+		EXIT,
+		SECCOMP,
 	}
 
 	private int tgkill (uint tgid, uint tid, Posix.Signal sig) {
-		return Linux.syscall (SysCall.tgkill, tgid, tid, sig);
+		return Linux.syscall (LinuxSyscall.TGKILL, tgid, tid, sig);
 	}
 
-
-	public extern bool _syscall_satisfies (int syscall_id, LinuxSyscall mask);
-
-	private void make_pty (out FileDescriptor read, out FileDescriptor write) throws Error {
-#if HAVE_OPENPTY
-		int rfd = -1, wfd = -1;
-		char name[Posix.Limits.PATH_MAX];
-		if (Linux.openpty (out rfd, out wfd, name, null, null) == -1)
-			throw new Error.NOT_SUPPORTED ("Unable to open PTY: %s", strerror (errno));
-
-		enable_close_on_exec (rfd);
-		enable_close_on_exec (wfd);
-
-		configure_terminal_attributes (rfd);
-
-		read = new FileDescriptor (rfd);
-		write = new FileDescriptor (wfd);
-#else
-		try {
-			int fds[2];
-			Unix.open_pipe (fds, Posix.FD_CLOEXEC);
-
-			read = new FileDescriptor (fds[0]);
-			write = new FileDescriptor (fds[1]);
-		} catch (GLib.Error e) {
-			throw new Error.NOT_SUPPORTED ("Unable to open pipe: %s", e.message);
-		}
-#endif
-	}
-
-#if HAVE_OPENPTY
-	private void enable_close_on_exec (int fd) {
-		Posix.fcntl (fd, Posix.F_SETFD, Posix.fcntl (fd, Posix.F_GETFD) | Posix.FD_CLOEXEC);
-	}
-
-	private void configure_terminal_attributes (int fd) {
-		var tios = Posix.termios ();
-		Posix.tcgetattr (fd, out tios);
-
-		tios.c_oflag &= ~Posix.ONLCR;
-		tios.c_cflag = (tios.c_cflag & Posix.CLOCAL) | Posix.CS8 | Posix.CREAD | Posix.HUPCL;
-		tios.c_lflag &= ~Posix.ECHO;
-
-		Posix.tcsetattr (fd, 0, tios);
-	}
-#endif
-
-	private sealed class ProcMapsSoEntry {
-		public uint64 base_address;
-		public string path;
-		public string identity;
-
-		private ProcMapsSoEntry (uint64 base_address, string path, string identity) {
-			this.base_address = base_address;
-			this.path = path;
-			this.identity = identity;
-		}
-
-		public static ProcMapsSoEntry? find_by_address (uint pid, uint64 address) {
-			var iter = MapsIter.for_pid (pid);
-			while (iter.next ()) {
-				uint64 start = iter.start_address;
-				uint64 end = iter.end_address;
-				if (address >= start && address < end)
-					return new ProcMapsSoEntry (start, iter.path, iter.identity);
-			}
-
-			return null;
-		}
-
-		public static ProcMapsSoEntry? find_by_path (uint pid, string path) {
-			var candidates = new Gee.ArrayList<Candidate> ();
-			Candidate? latest_candidate = null;
-			var iter = MapsIter.for_pid (pid);
-#if ANDROID
-			unowned string libc_path = Gum.Process.get_libc_module ().path;
-#endif
-			while (iter.next ()) {
-				string current_path = iter.path;
-				if (current_path == "[page size compat]")
-					continue;
-				if (current_path != path) {
-					latest_candidate = null;
-					continue;
-				}
-
-				string flags = iter.flags;
-
-#if ANDROID
-				if (current_path == libc_path && flags[3] == 's')
-					continue;
-#endif
-
-				if (iter.file_offset == 0) {
-					latest_candidate = new Candidate () {
-						entry = new ProcMapsSoEntry (iter.start_address, current_path, iter.identity),
-						total_ranges = 0,
-						executable_ranges = 0,
-					};
-					candidates.add (latest_candidate);
-				}
-
-				if (latest_candidate != null) {
-					latest_candidate.total_ranges++;
-					if (flags[2] == 'x')
-						latest_candidate.executable_ranges++;
-				}
-			}
-
-			candidates.sort ((a, b) => b.score () - a.score ());
-
-			if (candidates.is_empty)
-				return null;
-
-			return candidates.first ().entry;
-		}
-
-		private class Candidate {
-			public ProcMapsSoEntry entry;
-			public uint total_ranges;
-			public uint executable_ranges;
-
-			public int score () {
-				int result = (int) total_ranges;
-				if (executable_ranges == 0)
-					result = -result;
-				return result;
-			}
-		}
-
-		private class MapsIter {
-			private string? contents;
-			private MatchInfo? info;
-			private uint offset = 0;
-
-			public uint64 start_address {
-				get {
-					return uint64.parse (info.fetch (1), 16);
-				}
-			}
-
-			public uint64 end_address {
-				get {
-					return uint64.parse (info.fetch (2), 16);
-				}
-			}
-
-			public string flags {
-				owned get {
-					return info.fetch (3);
-				}
-			}
-
-			public uint64 file_offset {
-				get {
-					return uint64.parse (info.fetch (4), 16);
-				}
-			}
-
-			public string identity {
-				owned get {
-					return info.fetch (5);
-				}
-			}
-
-			public string path {
-				owned get {
-					return info.fetch (6);
-				}
-			}
-
-			public static MapsIter for_pid (uint pid) {
-				return new MapsIter (pid);
-			}
-
-			private MapsIter (uint pid) {
-				try {
-					FileUtils.get_contents ("/proc/%u/maps".printf (pid), out contents);
-				} catch (FileError e) {
-					return;
-				}
-
-				if (!/^([0-9a-f]+)-([0-9a-f]+) (\S{4}) ([0-9a-f]+) ([0-9a-f]{2,}:[0-9a-f]{2,} \d+) +([^\n]+)$/m.match (
-						contents, 0, out info)) {
-					assert_not_reached ();
-				}
-			}
-
-			public bool next () {
-				if (info == null)
-					return false;
-
-				if (offset > 0) {
-					try {
-						info.next ();
-					} catch (RegexError e) {
-						return false;
-					}
-				}
-				offset++;
-
-				return info.matches ();
-			}
-		}
-	}
+	public extern bool _syscall_satisfies (int syscall_id, LinuxSyscallMask mask);
 
 	private size_t round_size_to_page_size (size_t size) {
 		size_t page_size = Gum.query_page_size ();

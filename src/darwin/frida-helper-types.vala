@@ -1,6 +1,9 @@
+using Efni;
+
 namespace Frida {
 	public interface DarwinHelper : Object {
 		public signal void output (uint pid, int fd, uint8[] data);
+		public signal void gating_cancelled ();
 		public signal void spawn_added (HostSpawnInfo info);
 		public signal void spawn_removed (HostSpawnInfo info);
 		public signal void injected (uint id, uint pid, bool has_mapped_module, DarwinModuleDetails mapped_module);
@@ -16,10 +19,11 @@ namespace Frida {
 
 		public abstract async void preload (Cancellable? cancellable) throws Error, IOError;
 
-		public abstract async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError;
+		public abstract async void enable_spawn_gating (SpawnGatingScope scope, Cancellable? cancellable) throws Error, IOError;
 		public abstract async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError;
 		public abstract async HostSpawnInfo[] enumerate_pending_spawn (Cancellable? cancellable) throws Error, IOError;
-		public abstract async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError;
+		public abstract async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+			UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError;
 		public abstract async void launch (string identifier, HostSpawnOptions options,
 			Cancellable? cancellable) throws Error, IOError;
 		public abstract async void notify_launch_completed (string identifier, uint pid,
@@ -31,6 +35,7 @@ namespace Frida {
 		public abstract async void resume (uint pid, Cancellable? cancellable) throws Error, IOError;
 		public abstract async void kill_process (uint pid, Cancellable? cancellable) throws Error, IOError;
 		public abstract async void kill_application (string identifier, Cancellable? cancellable) throws Error, IOError;
+		public abstract async uint lookup_pid (string identifier, Cancellable? cancellable) throws Error, IOError;
 
 		public abstract async uint inject_library_file (uint pid, string path, string entrypoint, string data,
 			Cancellable? cancellable) throws Error, IOError;
@@ -49,6 +54,7 @@ namespace Frida {
 	[DBus (name = "re.frida.Helper")]
 	public interface DarwinRemoteHelper : Object {
 		public signal void output (uint pid, int fd, uint8[] data);
+		public signal void gating_cancelled ();
 		public signal void spawn_added (HostSpawnInfo info);
 		public signal void spawn_removed (HostSpawnInfo info);
 		public signal void injected (uint id, uint pid, bool has_mapped_module, DarwinModuleDetails mapped_module);
@@ -58,10 +64,12 @@ namespace Frida {
 
 		public abstract async void stop (Cancellable? cancellable) throws GLib.Error;
 
-		public abstract async void enable_spawn_gating (Cancellable? cancellable) throws GLib.Error;
+		public abstract async void enable_spawn_gating (SpawnGatingScope scope, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void disable_spawn_gating (Cancellable? cancellable) throws GLib.Error;
 		public abstract async HostSpawnInfo[] enumerate_pending_spawn (Cancellable? cancellable) throws GLib.Error;
 		public abstract async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws GLib.Error;
+		public abstract async uint spawn_with_stdio (string path, HostSpawnOptions options, UnixInputStream stdin_stream,
+			UnixOutputStream stdout_stream, UnixOutputStream stderr_stream, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void launch (string identifier, HostSpawnOptions options, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void notify_launch_completed (string identifier, uint pid,
 			Cancellable? cancellable) throws GLib.Error;
@@ -72,11 +80,14 @@ namespace Frida {
 		public abstract async void resume (uint pid, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void kill_process (uint pid, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void kill_application (string identifier, Cancellable? cancellable) throws GLib.Error;
+		public abstract async uint lookup_pid (string identifier, Cancellable? cancellable) throws GLib.Error;
 
 		public abstract async uint inject_library_file (uint pid, string path, string entrypoint, string data,
 			Cancellable? cancellable) throws GLib.Error;
 		public abstract async uint inject_library_blob (uint pid, string name, MappedLibraryBlob blob, string entrypoint,
 			string data, Cancellable? cancellable) throws GLib.Error;
+		public abstract async MappedLibraryBlob mmap_library (UnixInputStream memory, uint64 size,
+			Cancellable? cancellable) throws GLib.Error;
 		public abstract async void demonitor (uint id, Cancellable? cancellable) throws GLib.Error;
 		public abstract async uint demonitor_and_clone_injectee_state (uint id, Cancellable? cancellable) throws GLib.Error;
 		public abstract async void recreate_injectee_thread (uint pid, uint id, Cancellable? cancellable) throws GLib.Error;

@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class HostSessionService : Object {
 		private Gee.ArrayList<HostSessionBackend> backends = new Gee.ArrayList<HostSessionBackend> ();
@@ -47,6 +49,9 @@ namespace Frida {
 		}
 
 		private void add_nonlocal_backends () {
+#if HAVE_SIMMY_BACKEND
+			add_backend (new SimmyHostSessionBackend ());
+#endif
 #if !IOS && !ANDROID && !TVOS
 #if HAVE_FRUITY_BACKEND
 			add_backend (new FruityHostSessionBackend ());
@@ -161,8 +166,8 @@ namespace Frida {
 			get;
 		}
 
-		public abstract async HostSession create (HostSessionOptions? options = null,
-			Cancellable? cancellable = null) throws Error, IOError;
+		public abstract async HostSession create (HostSessionHub hub, HostSessionOptions? options, owned ConnectingFunc connecting,
+			Cancellable? cancellable) throws Error, IOError;
 		public abstract async void destroy (HostSession session, Cancellable? cancellable = null) throws Error, IOError;
 		public signal void host_session_detached (HostSession session);
 
@@ -180,6 +185,50 @@ namespace Frida {
 		public abstract void unlink_service_session (HostSession host_session, ServiceSessionId id);
 	}
 
+	public delegate void ConnectingFunc (string status, double progress);
+
+	private const uint16 PROVIDER_ICON_SIZE = 96;
+
+	internal Variant make_provider_icon (uint8[] png) {
+		return icon_from_png (png, PROVIDER_ICON_SIZE, PROVIDER_ICON_SIZE);
+	}
+
+	public interface HostSessionConnection : Object {
+		public abstract HostSession host_session {
+			get;
+		}
+
+		public abstract async AgentSession link_agent_session (AgentSessionId id, AgentMessageSink sink,
+			Cancellable? cancellable = null) throws Error, IOError;
+		public abstract void unlink_agent_session (AgentSessionId id);
+	}
+
+	public interface HostSessionHub : Object {
+		public abstract async HostSessionEntry resolve_host_session (string id, Cancellable? cancellable) throws Error, IOError;
+	}
+
+	public class NullHostSessionHub : Object, HostSessionHub {
+		public async HostSessionEntry resolve_host_session (string id, Cancellable? cancellable) throws Error, IOError {
+			throw new Error.NOT_SUPPORTED ("Host session lookup not supported");
+		}
+	}
+
+	public class HostSessionEntry : Object {
+		public HostSessionProvider provider {
+			get;
+			construct;
+		}
+
+		public HostSession session {
+			get;
+			construct;
+		}
+
+		public HostSessionEntry (HostSessionProvider provider, HostSession session) {
+			Object (provider: provider, session: session);
+		}
+	}
+
 	public enum HostSessionProviderKind {
 		LOCAL,
 		REMOTE,
@@ -191,6 +240,12 @@ namespace Frida {
 			get;
 			set;
 			default = new Gee.HashMap<string, Value?> ();
+		}
+
+		public HostSessionOptions copy () {
+			var opts = new HostSessionOptions ();
+			opts.map.set_all (map);
+			return opts;
 		}
 	}
 
@@ -264,7 +319,7 @@ namespace Frida {
 		}
 
 		protected virtual Variant? load_icon () {
-			return null;
+			return make_provider_icon (Frida.Data.Icons.get_local_png_blob ().data);
 		}
 
 		public async void close (Cancellable? cancellable) throws IOError {
@@ -277,7 +332,8 @@ namespace Frida {
 			host_session = null;
 		}
 
-		public async HostSession create (HostSessionOptions? options, Cancellable? cancellable) throws Error, IOError {
+		public async HostSession create (HostSessionHub hub, HostSessionOptions? options, owned ConnectingFunc connecting,
+				Cancellable? cancellable) throws Error, IOError {
 			if (host_session != null)
 				throw new Error.INVALID_OPERATION ("Already created");
 
@@ -321,10 +377,17 @@ namespace Frida {
 
 		public async ServiceSession link_service_session (HostSession host_session, ServiceSessionId id, Cancellable? cancellable)
 				throws Error, IOError {
-			throw new Error.NOT_SUPPORTED ("Services are not supported by this backend");
+			if (host_session != this.host_session)
+				throw new Error.INVALID_ARGUMENT ("Invalid host session");
+
+			return this.host_session.link_service_session (id);
 		}
 
 		public void unlink_service_session (HostSession host_session, ServiceSessionId id) {
+			if (host_session != this.host_session)
+				return;
+
+			this.host_session.unlink_service_session (id);
 		}
 
 		private void on_agent_session_detached (AgentSessionId id, SessionDetachReason reason, CrashInfo crash) {
@@ -332,10 +395,18 @@ namespace Frida {
 		}
 	}
 
-	public abstract class LocalHostSession : Object, HostSession, AgentController {
+	public abstract class LocalHostSession : Object, HostSession, HostSessionConnection, AgentController {
+		public HostSession host_session {
+			get {
+				return this;
+			}
+		}
+
 		private Gee.HashMap<uint, Cancellable> pending_establish_ops = new Gee.HashMap<uint, Cancellable> ();
 
 		private Gee.HashMap<uint, Future<AgentEntry>> agent_entries = new Gee.HashMap<uint, Future<AgentEntry>> ();
+		private Gee.Set<AgentEntry> unloading_agent_entries = new Gee.HashSet<AgentEntry> ();
+		private Gee.Set<uint> code_memory_delegating_pids = new Gee.HashSet<uint> ();
 
 		private Gee.HashMap<AgentSessionId?, AgentSessionEntry> agent_sessions =
 			new Gee.HashMap<AgentSessionId?, AgentSessionEntry> (AgentSessionId.hash, AgentSessionId.equal);
@@ -350,6 +421,8 @@ namespace Frida {
 
 		protected Injector injector;
 		protected Gee.HashMap<uint, uint> injectee_by_pid = new Gee.HashMap<uint, uint> ();
+
+		protected ServiceSessionRegistry service_session_registry = new ServiceSessionRegistry ();
 
 		protected Cancellable io_cancellable = new Cancellable ();
 
@@ -382,10 +455,16 @@ namespace Frida {
 						entry.resume_request = null;
 					}
 
-					yield destroy (entry, APPLICATION_REQUESTED, cancellable);
+					if (code_memory_delegating_pids.contains (entry.pid))
+						yield unload_and_destroy (entry, APPLICATION_REQUESTED);
+					else
+						yield destroy (entry, APPLICATION_REQUESTED, cancellable);
 				} catch (Error e) {
 				}
 			}
+
+			foreach (var entry in unloading_agent_entries.to_array ())
+				yield entry.wait_until_closed (cancellable);
 
 			io_cancellable.cancel ();
 		}
@@ -410,7 +489,12 @@ namespace Frida {
 		public abstract async HostProcessInfo[] enumerate_processes (HashTable<string, Variant> options,
 			Cancellable? cancellable) throws Error, IOError;
 
-		public abstract async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError;
+		public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+			yield enable_spawn_gating_with_options (make_parameters_dict (), cancellable);
+		}
+
+		public abstract async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+			Cancellable? cancellable) throws Error, IOError;
 
 		public abstract async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError;
 
@@ -665,27 +749,48 @@ namespace Frida {
 		protected string make_agent_parameters (uint pid, string remote_address, HashTable<string, Variant> options) throws Error {
 			var parameters = new StringBuilder (remote_address);
 
-			string[] features = { "exceptor", "exit-monitor", "thread-suspend-monitor" };
-			bool is_system_session = pid == 0;
-			foreach (string feature in features) {
-				bool enabled = true;
+			if (pid == 0) {
+				parameters.append ("|exit-monitor:off|thread-suspend-monitor:off");
+				return parameters.str;
+			}
 
-				if (is_system_session) {
-					enabled = feature == "exceptor";
-				} else {
-					Variant? val = options[feature];
-					if (val != null) {
-						if (!val.is_of_type (VariantType.STRING) || val.get_string () != "off")
-							throw new Error.INVALID_ARGUMENT ("The '%s' option is invalid", feature);
-						enabled = false;
-					}
-				}
+			Variant? exceptor = options["exceptor"];
+			if (exceptor != null) {
+				if (!exceptor.is_of_type (VariantType.STRING))
+					throw new Error.INVALID_ARGUMENT ("The 'exceptor' option is invalid");
+				unowned string mode = exceptor.get_string ();
+				if (mode != "off" && mode != "handler-only")
+					throw new Error.INVALID_ARGUMENT ("The 'exceptor' option is invalid");
+				parameters
+					.append ("|exceptor:")
+					.append (mode);
+			}
 
-				if (!enabled) {
+			string[] toggles = { "unwind-broker", "exit-monitor", "thread-suspend-monitor" };
+			foreach (string feature in toggles) {
+				Variant? val = options[feature];
+				if (val != null) {
+					if (!val.is_of_type (VariantType.STRING) || val.get_string () != "off")
+						throw new Error.INVALID_ARGUMENT ("The '%s' option is invalid", feature);
 					parameters
 						.append_c ('|')
 						.append (feature)
 						.append (":off");
+				}
+			}
+
+			Variant? offsets = options["linker-notifier-offsets"];
+			if (offsets != null) {
+				if (!offsets.is_of_type (new VariantType ("au")))
+					throw new Error.INVALID_ARGUMENT ("The 'linker-notifier-offsets' option is invalid");
+				uint n = (uint) offsets.n_children ();
+				if (n != 0) {
+					parameters.append ("|linker-notifier-offsets:");
+					for (uint i = 0; i != n; i++) {
+						if (i != 0)
+							parameters.append_c (',');
+						parameters.append (offsets.get_child_value (i).get_uint32 ().to_string ());
+					}
 				}
 			}
 
@@ -825,6 +930,15 @@ namespace Frida {
 			if (!prepare_teardown (entry))
 				return;
 
+			unloading_agent_entries.add (entry);
+			try {
+				yield perform_unload_and_destroy (entry, reason);
+			} finally {
+				unloading_agent_entries.remove (entry);
+			}
+		}
+
+		private async void perform_unload_and_destroy (AgentEntry entry, SessionDetachReason reason) throws IOError {
 			try {
 				yield entry.provider.unload (io_cancellable);
 			} catch (GLib.Error e) {
@@ -878,6 +992,8 @@ namespace Frida {
 			}
 
 			yield entry.close (cancellable);
+
+			code_memory_delegating_pids.remove (entry.pid);
 		}
 
 		protected virtual async CrashInfo? try_collect_crash (uint pid, Cancellable? cancellable) throws IOError {
@@ -901,16 +1017,21 @@ namespace Frida {
 			throw new Error.NOT_SUPPORTED ("Channels are not supported by this backend");
 		}
 
-		public async ServiceSessionId open_service (string address, Cancellable? cancellable) throws Error, IOError {
+		public virtual async ServiceSessionId open_service (string address, Cancellable? cancellable) throws Error, IOError {
 			throw new Error.NOT_SUPPORTED ("Services are not supported by this backend");
+		}
+
+		public ServiceSession link_service_session (ServiceSessionId id) throws Error {
+			return service_session_registry.link (id);
+		}
+
+		public void unlink_service_session (ServiceSessionId id) {
+			service_session_registry.unlink (id);
 		}
 
 #if !WINDOWS
 		public async HostChildId prepare_to_fork (uint parent_pid, Cancellable? cancellable, out uint parent_injectee_id,
 				out uint child_injectee_id, out GLib.Socket child_socket) throws Error, IOError {
-                        FileStream st = FileStream.open("/data/local/tmp/abcd.txt","w");
-                        st.printf("prepare to fork from pid %u\n", parent_pid);
-
 			if (!injectee_by_pid.has_key (parent_pid))
 				throw new Error.INVALID_ARGUMENT ("No injectee found for PID %u", parent_pid);
 			parent_injectee_id = injectee_by_pid[parent_pid];
@@ -924,7 +1045,6 @@ namespace Frida {
 
 			Socket local_socket, remote_socket;
 			IOStream local_stream;
-                        st.puts("before socket");
 			try {
 				local_socket = new Socket.from_fd (fds[0]);
 				remote_socket = new Socket.from_fd (fds[1]);
@@ -935,11 +1055,11 @@ namespace Frida {
 			}
 
 			var id = HostChildId (next_host_child_id++);
-                        st.puts("before start child conn");
+
 			start_child_connection.begin (id, local_stream);
 
 			child_socket = remote_socket;
-                        st.puts("after child conn");
+
 			return id;
 		}
 #endif
@@ -1118,6 +1238,42 @@ namespace Frida {
 			yield request.await (cancellable);
 		}
 
+		public uint64 allocate_memory (uint pid, uint64 near_address, uint64 max_distance, uint64 size,
+				uint64 alignment, Gum.PageProtection prot, Cancellable? cancellable) throws Error, IOError {
+			var memory = open_delegated_process_memory (pid);
+
+			Gum.Address address = (max_distance != 0)
+				? memory.alloc_near (near_address, (size_t) max_distance, (size_t) size, (size_t) alignment)
+				: memory.alloc ((size_t) size, (size_t) alignment);
+			if (address == 0)
+				throw new Error.NOT_SUPPORTED ("Unable to allocate memory in target process");
+
+			if (!memory.protect (address, (size_t) size, prot)) {
+				memory.free (address, (size_t) size);
+				throw new Error.PERMISSION_DENIED ("Unable to protect memory in target process");
+			}
+
+			return address;
+		}
+
+		public void protect_memory (uint pid, uint64 address, uint64 size, Gum.PageProtection prot,
+				Cancellable? cancellable) throws Error, IOError {
+			var memory = open_delegated_process_memory (pid);
+
+			if (!memory.protect (address, (size_t) size, prot))
+				throw new Error.PERMISSION_DENIED ("Unable to protect memory in target process");
+		}
+
+		private Gum.ProcessMemory open_delegated_process_memory (uint pid) throws Error {
+			code_memory_delegating_pids.add (pid);
+
+			return open_process_memory (pid);
+		}
+
+		protected virtual Gum.ProcessMemory open_process_memory (uint pid) throws Error {
+			throw new Error.NOT_SUPPORTED ("Memory delegation is not supported on this OS");
+		}
+
 		private void add_pending_child (HostChildInfo info) {
 			pending_children[info.pid] = info;
 			child_added (info);
@@ -1256,7 +1412,10 @@ namespace Frida {
 
 				provider.child_gating_changed.disconnect (on_child_gating_changed);
 
-				if (connection != null) {
+				var container = provider as AgentContainer;
+				if (container != null) {
+					yield container.close_sessions (sessions, cancellable);
+				} else if (connection != null) {
 					try {
 						yield connection.close (cancellable);
 					} catch (GLib.Error e) {
@@ -1407,27 +1566,10 @@ namespace Frida {
 		}
 	}
 
-	internal sealed class TemporaryHelperFile : Object, HelperFile {
-		public string path {
-			owned get {
-				return file.path;
-			}
-		}
-
-		public TemporaryFile file {
-			get;
-			construct;
-		}
-
-		public TemporaryHelperFile (TemporaryFile file) {
-			Object (file: file);
-		}
-	}
-
 	public abstract class InternalAgent : Object, AgentMessageSink, RpcPeer {
 		public signal void unloaded ();
 
-		public weak LocalHostSession host_session {
+		public weak HostSessionConnection connection {
 			get;
 			construct;
 		}
@@ -1451,11 +1593,7 @@ namespace Frida {
 		construct {
 			rpc_client = new RpcClient (this);
 
-			host_session.agent_session_detached.connect (on_agent_session_detached);
-		}
-
-		~InternalAgent () {
-			host_session.agent_session_detached.disconnect (on_agent_session_detached);
+			connection.host_session.agent_session_detached.connect (on_agent_session_detached);
 		}
 
 		public async void close (Cancellable? cancellable) throws IOError {
@@ -1467,6 +1605,8 @@ namespace Frida {
 			}
 
 			yield ensure_unloaded (cancellable);
+
+			connection.host_session.agent_session_detached.disconnect (on_agent_session_detached);
 		}
 
 		protected abstract async uint get_target_pid (Cancellable? cancellable) throws Error, IOError;
@@ -1520,9 +1660,9 @@ namespace Frida {
 				target_pid = yield get_target_pid (cancellable);
 
 				try {
-					session_id = yield host_session.attach (target_pid, attach_options, cancellable);
+					session_id = yield connection.host_session.attach (target_pid, attach_options, cancellable);
 
-					session = yield host_session.link_agent_session (session_id, (AgentMessageSink) this, cancellable);
+					session = yield connection.link_agent_session (session_id, (AgentMessageSink) this, cancellable);
 
 					string? source = yield load_source (cancellable);
 					if (source != null) {

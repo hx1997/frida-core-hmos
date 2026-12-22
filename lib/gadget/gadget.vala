@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida.Gadget {
 	private sealed class Config : Object, Json.Serializable {
 		public Object interaction {
@@ -22,12 +24,6 @@ namespace Frida.Gadget {
 			get;
 			set;
 			default = Gum.CodeSigningPolicy.OPTIONAL;
-		}
-
-		private ObjectClass klass = (ObjectClass) typeof (Config).class_ref ();
-
-		public Json.Node serialize_property (string property_name, GLib.Value value, GLib.ParamSpec pspec) {
-			return default_serialize_property (property_name, value, pspec);
 		}
 
 		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
@@ -77,20 +73,6 @@ namespace Frida.Gadget {
 			value = Value (pspec.value_type);
 			return false;
 		}
-
-		public unowned ParamSpec? find_property (string name) {
-			return klass.find_property (name);
-		}
-
-		public new Value get_property (ParamSpec pspec) {
-			var val = Value (pspec.value_type);
-			base.get_property (pspec.name, ref val);
-			return val;
-		}
-
-		public new void set_property (ParamSpec pspec, Value value) {
-			base.set_property (pspec.name, value);
-		}
 	}
 
 	private sealed class ScriptInteraction : Object, Json.Serializable {
@@ -112,12 +94,6 @@ namespace Frida.Gadget {
 			default = Script.ChangeBehavior.IGNORE;
 		}
 
-		private ObjectClass klass = (ObjectClass) typeof (ScriptInteraction).class_ref ();
-
-		public Json.Node serialize_property (string property_name, GLib.Value value, GLib.ParamSpec pspec) {
-			return default_serialize_property (property_name, value, pspec);
-		}
-
 		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
 			if (property_name == "parameters" && property_node.get_node_type () == Json.NodeType.OBJECT) {
 				var v = Value (typeof (Json.Node));
@@ -128,20 +104,6 @@ namespace Frida.Gadget {
 
 			value = Value (pspec.value_type);
 			return false;
-		}
-
-		public unowned ParamSpec? find_property (string name) {
-			return klass.find_property (name);
-		}
-
-		public new Value get_property (ParamSpec pspec) {
-			var val = Value (pspec.value_type);
-			base.get_property (pspec.name, ref val);
-			return val;
-		}
-
-		public new void set_property (ParamSpec pspec, Value value) {
-			base.set_property (pspec.name, value);
 		}
 	}
 
@@ -183,12 +145,6 @@ namespace Frida.Gadget {
 			default = Script.ChangeBehavior.IGNORE;
 		}
 
-		private ObjectClass klass = (ObjectClass) typeof (ScriptConfig).class_ref ();
-
-		public Json.Node serialize_property (string property_name, GLib.Value value, GLib.ParamSpec pspec) {
-			return default_serialize_property (property_name, value, pspec);
-		}
-
 		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
 			if (property_name == "parameters" && property_node.get_node_type () == Json.NodeType.OBJECT) {
 				var v = Value (typeof (Json.Node));
@@ -199,20 +155,6 @@ namespace Frida.Gadget {
 
 			value = Value (pspec.value_type);
 			return false;
-		}
-
-		public unowned ParamSpec? find_property (string name) {
-			return klass.find_property (name);
-		}
-
-		public new Value get_property (ParamSpec pspec) {
-			var val = Value (pspec.value_type);
-			base.get_property (pspec.name, ref val);
-			return val;
-		}
-
-		public new void set_property (ParamSpec pspec, Value value) {
-			base.set_property (pspec.name, value);
 		}
 	}
 
@@ -299,8 +241,6 @@ namespace Frida.Gadget {
 			default = make_empty_json_object ();
 		}
 
-		private ObjectClass klass = (ObjectClass) typeof (ConnectInteraction).class_ref ();
-
 		public bool deserialize_property (string property_name, out Value value, ParamSpec pspec, Json.Node property_node) {
 			if (property_name == "parameters" && property_node.get_node_type () == Json.NodeType.OBJECT) {
 				var v = Value (typeof (Json.Node));
@@ -311,20 +251,6 @@ namespace Frida.Gadget {
 
 			value = Value (pspec.value_type);
 			return false;
-		}
-
-		public unowned ParamSpec? find_property (string name) {
-			return klass.find_property (name);
-		}
-
-		public new Value get_property (ParamSpec pspec) {
-			var val = Value (pspec.value_type);
-			base.get_property (pspec.name, ref val);
-			return val;
-		}
-
-		public new void set_property (ParamSpec pspec, Value value) {
-			base.set_property (pspec.name, value);
 		}
 	}
 
@@ -481,6 +407,12 @@ namespace Frida.Gadget {
 
 		interceptor = Gum.Interceptor.obtain ();
 		interceptor.begin_transaction ();
+
+#if DARWIN
+		if (mapped_range != null)
+			Environment.ensure_debugger_breakpoints_only ();
+#endif
+
 		exceptor = Gum.Exceptor.obtain ();
 
 		try {
@@ -700,6 +632,11 @@ namespace Frida.Gadget {
 					controller = null;
 
 					exceptor = null;
+
+#if DARWIN
+					Environment.allow_stolen_breakpoints ();
+#endif
+
 					interceptor = null;
 				}
 			}
@@ -759,7 +696,7 @@ namespace Frida.Gadget {
 		}
 
 		try {
-			return Json.gobject_from_data (typeof (Config), config_data) as Config;
+			return (Config) Json.gobject_from_data (typeof (Config), config_data);
 		} catch (GLib.Error e) {
 			throw new Error.INVALID_ARGUMENT ("Invalid config: %s", e.message);
 		}
@@ -767,7 +704,7 @@ namespace Frida.Gadget {
 
 	private Config parse_config (string config_data) throws Error {
 		try {
-			return Json.gobject_from_data (typeof (Config), config_data) as Config;
+			return (Config) Json.gobject_from_data (typeof (Config), config_data);
 		} catch (GLib.Error e) {
 			throw new Error.INVALID_ARGUMENT ("Invalid config: %s", e.message);
 		}
@@ -1045,7 +982,7 @@ namespace Frida.Gadget {
 		private ScriptEngine engine;
 		private Gee.HashMap<string, Script> scripts = new Gee.HashMap<string, Script> ();
 		private bool scan_in_progress = false;
-		private GLib.FileMonitor monitor;
+		private FileMonitor? monitor;
 		private Source unchanged_timeout;
 
 		public ScriptDirectoryRunner (Config config, Location location) {
@@ -1064,12 +1001,12 @@ namespace Frida.Gadget {
 			var interaction = config.interaction as ScriptDirectoryInteraction;
 
 			if (interaction.on_change == ScriptDirectoryInteraction.ChangeBehavior.RESCAN) {
+				var monitor = new FileMonitor (directory_path);
 				try {
-					var path = directory_path;
-					var monitor = File.new_for_path (path).monitor_directory (FileMonitorFlags.NONE);
-					monitor.changed.connect (on_file_changed);
+					yield monitor.enable ();
+					monitor.change.connect (on_file_changed);
 					this.monitor = monitor;
-				} catch (GLib.Error e) {
+				} catch (Error e) {
 					log_warning ("Failed to watch directory: " + e.message);
 				}
 			}
@@ -1086,8 +1023,12 @@ namespace Frida.Gadget {
 
 		protected override async void on_stop () {
 			if (monitor != null) {
-				monitor.changed.disconnect (on_file_changed);
-				monitor.cancel ();
+				monitor.change.disconnect (on_file_changed);
+				try {
+					yield monitor.disable ();
+				} catch (GLib.Error e) {
+					assert_not_reached ();
+				}
 				monitor = null;
 			}
 
@@ -1205,8 +1146,8 @@ namespace Frida.Gadget {
 			return false;
 		}
 
-		private void on_file_changed (File file, File? other_file, FileMonitorEvent event_type) {
-			if (event_type == FileMonitorEvent.CHANGES_DONE_HINT)
+		private void on_file_changed (string file_path, string? other_file_path, FileMonitorEvent event) {
+			if (event == FileMonitorEvent.CHANGES_DONE_HINT)
 				return;
 
 			var source = new TimeoutSource (50);
@@ -1234,7 +1175,7 @@ namespace Frida.Gadget {
 			}
 
 			try {
-				return Json.gobject_from_data (typeof (ScriptConfig), data) as ScriptConfig;
+				return (ScriptConfig) Json.gobject_from_data (typeof (ScriptConfig), data);
 			} catch (GLib.Error e) {
 				throw new Error.INVALID_ARGUMENT ("Invalid config: %s", e.message);
 			}
@@ -1279,7 +1220,7 @@ namespace Frida.Gadget {
 
 		private AgentScriptId id;
 		private bool load_in_progress = false;
-		private GLib.FileMonitor monitor;
+		private FileMonitor? monitor;
 		private Source unchanged_timeout;
 		private RpcClient rpc_client;
 
@@ -1300,9 +1241,10 @@ namespace Frida.Gadget {
 			engine.message_from_script.connect (on_message);
 
 			if (on_change == ChangeBehavior.RELOAD) {
+				var monitor = new FileMonitor (path);
 				try {
-					var monitor = File.new_for_path (path).monitor_file (FileMonitorFlags.NONE);
-					monitor.changed.connect (on_file_changed);
+					yield monitor.enable ();
+					monitor.change.connect (on_file_changed);
 					this.monitor = monitor;
 				} catch (GLib.Error e) {
 					log_warning ("Failed to watch %s: %s".printf (path, e.message));
@@ -1325,8 +1267,12 @@ namespace Frida.Gadget {
 
 		public async void stop () {
 			if (monitor != null) {
-				monitor.changed.disconnect (on_file_changed);
-				monitor.cancel ();
+				monitor.change.disconnect (on_file_changed);
+				try {
+					yield monitor.disable ();
+				} catch (GLib.Error e) {
+					assert_not_reached ();
+				}
 				monitor = null;
 			}
 
@@ -1391,8 +1337,8 @@ namespace Frida.Gadget {
 			}
 		}
 
-		private void on_file_changed (File file, File? other_file, FileMonitorEvent event_type) {
-			if (event_type == FileMonitorEvent.CHANGES_DONE_HINT)
+		private void on_file_changed (string file_path, string? other_file_path, FileMonitorEvent event) {
+			if (event == FileMonitorEvent.CHANGES_DONE_HINT)
 				return;
 
 			var source = new TimeoutSource (50);
@@ -1748,7 +1694,7 @@ namespace Frida.Gadget {
 			}
 		}
 
-		private class ControlChannel : Object, Peer, HostSession {
+		private class ControlChannel : Object, Peer, HostSession, GadgetSession {
 			public weak ControlServer parent {
 				get;
 				construct;
@@ -1778,6 +1724,9 @@ namespace Frida.Gadget {
 				try {
 					HostSession host_session = this;
 					registrations.add (connection.register_object (Frida.ObjectPath.HOST_SESSION, host_session));
+
+					GadgetSession gadget_session = this;
+					registrations.add (connection.register_object (Frida.ObjectPath.GADGET_SESSION, gadget_session));
 
 					AuthenticationService null_auth = new NullAuthenticationService ();
 					registrations.add (connection.register_object (Frida.ObjectPath.AUTHENTICATION_SERVICE, null_auth));
@@ -1872,6 +1821,11 @@ namespace Frida.Gadget {
 				throw new Error.NOT_SUPPORTED ("Not possible when embedded");
 			}
 
+			public async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+					Cancellable? cancellable) throws Error, IOError {
+				throw new Error.NOT_SUPPORTED ("Not possible when embedded");
+			}
+
 			public async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
 				throw new Error.NOT_SUPPORTED ("Not possible when embedded");
 			}
@@ -1939,6 +1893,22 @@ namespace Frida.Gadget {
 
 			public async ServiceSessionId open_service (string address, Cancellable? cancellable) throws Error, IOError {
 				throw new Error.NOT_SUPPORTED ("Unable to open services when embedded");
+			}
+
+			public async void break_and_resume (Cancellable? cancellable) throws Error, IOError {
+#if DARWIN
+				Environment.break_and_resume ();
+#else
+				throw new Error.NOT_SUPPORTED ("This API is only applicable on Darwin");
+#endif
+			}
+
+			public async void break_and_detach (Cancellable? cancellable) throws Error, IOError {
+#if DARWIN
+				Environment.break_and_detach ();
+#else
+				throw new Error.NOT_SUPPORTED ("This API is only applicable on Darwin");
+#endif
 			}
 
 			private void validate_pid (uint pid) throws Error {
@@ -2179,6 +2149,10 @@ namespace Frida.Gadget {
 #if DARWIN
 		private extern void detect_darwin_location_fields (Gum.Address our_address, ref string? executable_name,
 			ref string? our_path, ref Gum.MemoryRange? our_range);
+		private extern void ensure_debugger_breakpoints_only ();
+		private extern void allow_stolen_breakpoints ();
+		private extern void break_and_resume ();
+		private extern void break_and_detach ();
 #endif
 	}
 

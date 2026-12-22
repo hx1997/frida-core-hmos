@@ -78,7 +78,9 @@ namespace Frida {
 						if (runtime != null) {
 							var set_argv0 = (void *) runtime.find_export_by_name ("_Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring");
 							if (set_argv0 != null) {
-								interceptor.attach (set_argv0, listener, (void *) HookId.SET_ARGV0);
+								var set_argv0_options = Gum.AttachOptions ();
+								set_argv0_options.listener_function_data = (void *) HookId.SET_ARGV0;
+								interceptor.attach (set_argv0, listener, set_argv0_options);
 								child_recovery_behavior = DEFERRED_UNTIL_SET_CONTEXT;
 							}
 						}
@@ -86,8 +88,11 @@ namespace Frida {
 						var selinux = Gum.Process.find_module_by_name ("libselinux.so");
 						if (selinux != null) {
 							var setcontext = (void *) selinux.find_export_by_name ("selinux_android_setcontext");
-							if (setcontext != null)
-								interceptor.attach (setcontext, listener, (void *) HookId.SET_CTX);
+							if (setcontext != null) {
+								var setcontext_options = Gum.AttachOptions ();
+								setcontext_options.listener_function_data = (void *) HookId.SET_CTX;
+								interceptor.attach (setcontext, listener, setcontext_options);
+							}
 						}
 					}*/
 					if (cmdline == "appspawn") {
@@ -98,7 +103,9 @@ namespace Frida {
 							 * Recover the agent only after that switch has completed. */
 							var set_context = (void *) runtime.find_export_by_name ("SetSelinuxCon");
 							if (set_context != null) {
-								interceptor.attach (set_context, listener, (void *) HookId.SET_CTX);
+								var set_context_options = Gum.AttachOptions ();
+								set_context_options.listener_function_data = (void *) HookId.SET_CTX;
+								interceptor.attach (set_context, listener, set_context_options);
 								child_recovery_behavior = DEFERRED_UNTIL_SET_CONTEXT;
 							}
 						}
@@ -108,8 +115,10 @@ namespace Frida {
 				}
 			}
 //#endif
-                        
-			interceptor.attach (fork_impl, listener, (void *) HookId.FORK);
+
+			var fork_options = Gum.AttachOptions ();
+			fork_options.listener_function_data = (void *) HookId.FORK;
+			interceptor.attach (fork_impl, listener, fork_options);
 			interceptor.replace (vfork_impl, fork_impl);
 		}
 

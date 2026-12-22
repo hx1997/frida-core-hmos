@@ -1,7 +1,23 @@
+using Efni;
+
 namespace Frida {
+	/**
+	 * Searches for and installs npm packages of Frida agents, for use with the
+	 * {@link Compiler}.
+	 */
 	public sealed class PackageManager : Object {
+		/**
+		 * Emitted as an install progresses.
+		 *
+		 * @param phase the current phase of the installation
+		 * @param fraction progress within the phase, from 0 to 1
+		 * @param details optional human-readable detail
+		 */
 		public signal void install_progress (PackageInstallPhase phase, double fraction, string? details = null);
 
+		/**
+		 * The npm registry host to use.
+		 */
 		public string registry {
 			get;
 			set;
@@ -10,6 +26,9 @@ namespace Frida {
 
 		private Soup.Session session;
 
+		/**
+		 * Creates a package manager.
+		 */
 		public PackageManager () {
 			string cache_dir = Path.build_filename (Environment.get_user_cache_dir (), "frida", "package-manager");
 			var cache = new Soup.Cache (cache_dir, Soup.CacheType.SINGLE_USER);
@@ -18,6 +37,13 @@ namespace Frida {
 			session.add_feature (cache);
 		}
 
+		/**
+		 * Searches the registry for packages matching a query.
+		 *
+		 * @param query the search query
+		 * @param options search options such as paging, or null
+		 * @return the matching packages
+		 */
 		public async PackageSearchResult search (string query, PackageSearchOptions? options = null,
 				Cancellable? cancellable = null) throws Error, IOError {
 			var opts = (options != null) ? options : new PackageSearchOptions ();
@@ -89,58 +115,70 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Installs packages into a project, emitting {@link
+		 * PackageManager.install_progress} as it goes.
+		 *
+		 * @param options install options, such as the project directory and the
+		 *   packages to install, or null
+		 * @return the result of the installation
+		 */
 		public async PackageInstallResult install (PackageInstallOptions? options = null, Cancellable? cancellable = null)
 				throws Error, IOError {
-			install_progress (INITIALIZING, 0.0);
+			try {
+				install_progress (INITIALIZING, 0.0);
 
-			var opts = (options != null) ? options : new PackageInstallOptions ();
+				var opts = (options != null) ? options : new PackageInstallOptions ();
 
-			File project_root = compute_project_root (opts);
-			File pkg_json_file = project_root.get_child ("package.json");
-			File lock_file = project_root.get_child ("package-lock.json");
+				File project_root = compute_project_root (opts);
+				File pkg_json_file = project_root.get_child ("package.json");
+				File lock_file = project_root.get_child ("package-lock.json");
 
-			var cache = new PackageDataCache (this, cancellable);
+				var cache = new PackageDataCache (this, cancellable);
 
-			var specs = parse_mutation_specs (ADD, opts.specs, opts.role);
-			var manifest = yield read_manifest (pkg_json_file, cancellable);
-			bool dirty = yield apply_specs_to_manifest (specs, manifest, cache, cancellable);
+				var specs = parse_mutation_specs (ADD, opts.specs, opts.role);
+				var manifest = yield read_manifest (pkg_json_file, cancellable);
+				bool dirty = yield apply_specs_to_manifest (specs, manifest, cache, cancellable);
 
-			install_progress (PREPARING_DEPENDENCIES, 0.05);
+				install_progress (PREPARING_DEPENDENCIES, 0.05);
 
-			Gee.Map<string, PackageLockPackageInfo>? locked = yield read_lockfile (lock_file, cancellable);
+				Gee.Map<string, PackageLockPackageInfo>? locked = yield read_lockfile (lock_file, cancellable);
 
-			bool lock_clean = !dirty && locked != null && deps_match (manifest, locked[""].dependencies);
+				bool lock_clean = !dirty && locked != null && deps_match (manifest, locked[""].dependencies);
 
-			var installed_packages = new Gee.ArrayList<Package> ();
+				var installed_packages = new Gee.ArrayList<Package> ();
 
-			if (lock_clean) {
-				var root = lock_to_graph (manifest, locked);
-				yield reify_graph (root, project_root, opts.omits, installed_packages, 0.05, 0.98, cancellable);
-			} else {
-				PackageNode? base_graph = null;
-				if (locked != null)
-					base_graph = lock_to_graph (manifest, locked);
+				if (lock_clean) {
+					var root = lock_to_graph (manifest, locked);
+					yield reify_graph (root, project_root, opts.omits, installed_packages, 0.05, 0.98, cancellable);
+				} else {
+					PackageNode? base_graph = null;
+					if (locked != null)
+						base_graph = lock_to_graph (manifest, locked);
 
-				var tree = yield build_tree (manifest, base_graph, cache, cancellable);
+					var tree = yield build_tree (manifest, base_graph, cache, cancellable);
 
-				foreach (var orphan in tree.orphans)
-					yield FS.rmtree_async (install_dir_for_dependency (orphan, project_root), cancellable);
+					foreach (var orphan in tree.orphans)
+						yield FS.rmtree_async (install_dir_for_dependency (orphan, project_root), cancellable);
 
-				yield reify_graph (tree.root, project_root, opts.omits, installed_packages, 0.85, 0.98, cancellable);
+					yield reify_graph (tree.root, project_root, opts.omits, installed_packages, 0.85, 0.98, cancellable);
 
-				yield write_manifest (manifest, pkg_json_file, cancellable);
-				yield write_lockfile (manifest, tree.root, lock_file, cancellable);
+					yield write_manifest (manifest, pkg_json_file, cancellable);
+					yield write_lockfile (manifest, tree.root, lock_file, cancellable);
+				}
+
+				install_progress (COMPLETE, 1.0);
+
+				installed_packages.sort ((a, b) => strcmp (a.name, b.name));
+
+				return new PackageInstallResult (new PackageList (installed_packages));
+			} catch (Efni.Error e) {
+				throw_api_error (e);
 			}
-
-			install_progress (COMPLETE, 1.0);
-
-			installed_packages.sort ((a, b) => strcmp (a.name, b.name));
-
-			return new PackageInstallResult (new PackageList (installed_packages));
 		}
 
 		private async BuildTreeResult build_tree (Manifest manifest, PackageNode? base_node, PackageDataCache cache,
-				Cancellable? cancellable) throws Error, IOError {
+				Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			if (base_node == null) {
 				var root = yield build_tree_from_scratch (manifest, cache, cancellable);
 				return new BuildTreeResult () {
@@ -175,7 +213,7 @@ namespace Frida {
 		}
 
 		private async PackageNode build_tree_from_scratch (Manifest manifest, PackageDataCache cache, Cancellable? cancellable)
-				throws Error, IOError {
+				throws Error, Efni.Error, IOError {
 			var root = yield build_ideal_graph (manifest, cache, 0.05, 0.75, cancellable);
 
 			install_progress (RESOLVING_PACKAGE, 0.80);
@@ -186,7 +224,7 @@ namespace Frida {
 		}
 
 		private async PackageNode build_ideal_graph (Manifest manifest, PackageDataCache cache, double start_fraction,
-				double end_fraction, Cancellable? cancellable) throws Error, IOError {
+				double end_fraction, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			var root = new PackageNode (manifest.name, manifest.version, manifest.dependencies);
 
 			var q = new Gee.ArrayQueue<DepQueueItem> ();
@@ -231,7 +269,7 @@ namespace Frida {
 		}
 
 		private static async PackageNode build_ideal_subtree (string name, string spec, PackageDataCache cache,
-				Cancellable? cancellable) throws Error, IOError {
+				Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			ResolvedPackageData pdata = yield cache.fetch (name, new PackageVersion (spec)).wait_async (cancellable);
 
 			var root = new PackageNode (pdata.name, pdata.effective_version, pdata.dependencies);
@@ -376,7 +414,7 @@ namespace Frida {
 		}
 
 		private async void patch_holes (Gee.List<PackageNode> anchors, Manifest manifest, PackageDataCache cache,
-				double start_fraction, double end_fraction, Cancellable? cancellable) throws Error, IOError {
+				double start_fraction, double end_fraction, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			var chunks = new Gee.ArrayList<HolePatchChunk> ();
 			uint total_to_patch = 0;
 			foreach (PackageNode anchor in anchors) {
@@ -699,9 +737,11 @@ namespace Frida {
 				PackageRole role) {
 			var specs = new Gee.ArrayList<MutationSpec> ();
 			foreach (string raw_spec in raw_specs) {
-				var parts = raw_spec.split ("@", 2);
-				unowned string name = parts[0];
-				string range = (parts.length == 2) ? parts[1] : "";
+				int sep_offset = raw_spec.has_prefix ("@") ? 1 : 0;
+				int sep = raw_spec.index_of_char ('@', sep_offset);
+
+				string name = (sep != -1) ? raw_spec[:sep] : raw_spec;
+				string range = (sep != -1) ? raw_spec[sep + 1:] : "";
 
 				specs.add (new MutationSpec () {
 					kind = kind,
@@ -714,7 +754,7 @@ namespace Frida {
 		}
 
 		private static async bool apply_specs_to_manifest (Gee.List<MutationSpec> specs, Manifest manifest, PackageDataCache cache,
-				Cancellable? cancellable) throws Error, IOError {
+				Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			bool dirty = false;
 			PackageDependencies deps = manifest.dependencies;
 
@@ -751,7 +791,7 @@ namespace Frida {
 			return dirty;
 		}
 
-		private static async Manifest read_manifest (File location, Cancellable? cancellable) throws Error, IOError {
+		private static async Manifest read_manifest (File location, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			var m = new Manifest ();
 
 			if (location.query_exists (cancellable)) {
@@ -785,7 +825,7 @@ namespace Frida {
 		}
 
 		private static async void write_manifest (Manifest manifest, File location, Cancellable? cancellable)
-				throws Error, IOError {
+				throws Error, Efni.Error, IOError {
 			Json.Node root = manifest.root;
 			Json.Object obj = root.get_object ();
 
@@ -836,7 +876,7 @@ namespace Frida {
 		}
 
 		private static async Gee.Map<string, PackageLockPackageInfo>? read_lockfile (File lock_file, Cancellable? cancellable)
-				throws Error, IOError {
+				throws Error, Efni.Error, IOError {
 			if (!lock_file.query_exists (cancellable))
 				return null;
 
@@ -929,7 +969,7 @@ namespace Frida {
 		}
 
 		private async void write_lockfile (Manifest manifest, PackageNode root, File lock_file, Cancellable? cancellable)
-				throws Error, IOError {
+				throws Error, Efni.Error, IOError {
 			var b = new Json.Builder ();
 			b.begin_object ();
 			string? name = manifest.name;
@@ -1223,6 +1263,8 @@ namespace Frida {
 
 				return r;
 			} catch (Error e) {
+				return null;
+			} catch (Efni.Error e) {
 				return null;
 			}
 		}
@@ -1686,7 +1728,7 @@ namespace Frida {
 						packument_cache[name] = packument_promise;
 					}
 					var packument_node = yield packument_promise.future.wait_async (cancellable);
-					var packument_reader = new Json.Reader (packument_node);
+					var packument_reader = make_json_reader_taking_node ((owned) packument_node);
 
 					string? version_from_dist_tag = null;
 					if (!packument_reader.read_member ("dist-tags"))
@@ -2156,7 +2198,7 @@ namespace Frida {
 		}
 
 		private async void download_and_unpack (string name, string version, string tarball_url, File dest_root, string? integrity,
-				string? shasum, Cancellable? cancellable) throws Error, IOError {
+				string? shasum, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			string progress_details = "%s@%s".printf (name, version);
 			install_progress (DOWNLOADING_PACKAGE, 0.0, progress_details);
 
@@ -2214,6 +2256,8 @@ namespace Frida {
 				try {
 					yield tar_reader.feed (buffer[:n], cancellable);
 				} catch (Error e) {
+					throw new Error.PROTOCOL ("Unable to extract tarball at %s: %s", tarball_url, e.message);
+				} catch (Efni.Error e) {
 					throw new Error.PROTOCOL ("Unable to extract tarball at %s: %s", tarball_url, e.message);
 				}
 				read_total += (size_t) n;
@@ -2279,7 +2323,7 @@ namespace Frida {
 
 		private async Json.Reader fetch (string resource, Cancellable? cancellable) throws Error, IOError {
 			var root = yield fetch_node (resource, cancellable);
-			return new Json.Reader (root);
+			return make_json_reader_taking_node ((owned) root);
 		}
 
 		private async Json.Node fetch_node (string resource, Cancellable? cancellable) throws Error, IOError {
@@ -2304,7 +2348,7 @@ namespace Frida {
 				throw new Error.PROTOCOL ("Unable to parse response from %s: %s", url, e.message);
 			}
 
-			return parser.get_root ();
+			return parser.steal_root ();
 		}
 
 		private T create<T> () {
@@ -2319,34 +2363,80 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * The phases an install passes through, reported via
+	 * {@link PackageManager.install_progress}.
+	 */
 	public enum PackageInstallPhase {
+		/**
+		 * Getting ready to install.
+		 */
 		INITIALIZING,
+		/**
+		 * Preparing the dependency set.
+		 */
 		PREPARING_DEPENDENCIES,
+		/**
+		 * Resolving a package to a concrete version.
+		 */
 		RESOLVING_PACKAGE,
+		/**
+		 * Fetching a resource.
+		 */
 		FETCHING_RESOURCE,
+		/**
+		 * The package was already installed.
+		 */
 		PACKAGE_ALREADY_INSTALLED,
+		/**
+		 * Downloading a package.
+		 */
 		DOWNLOADING_PACKAGE,
+		/**
+		 * A package was installed.
+		 */
 		PACKAGE_INSTALLED,
+		/**
+		 * Resolving and installing the full dependency set.
+		 */
 		RESOLVING_AND_INSTALLING_ALL,
+		/**
+		 * The installation is complete.
+		 */
 		COMPLETE,
 	}
 
+	/**
+	 * A package available in the registry.
+	 */
 	public sealed class Package : Object {
+		/**
+		 * The package name.
+		 */
 		public string name {
 			get;
 			construct;
 		}
 
+		/**
+		 * The package version.
+		 */
 		public string version {
 			get;
 			construct;
 		}
 
+		/**
+		 * A short description of the package, if any.
+		 */
 		public string? description {
 			get;
 			construct;
 		}
 
+		/**
+		 * A URL with more information about the package, if any.
+		 */
 		public string? url {
 			get;
 			construct;
@@ -2370,13 +2460,31 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * The role a package plays among a project's dependencies.
+	 */
 	public enum PackageRole {
+		/**
+		 * A regular runtime dependency.
+		 */
 		RUNTIME,
+		/**
+		 * A development-only dependency.
+		 */
 		DEVELOPMENT,
+		/**
+		 * An optional dependency.
+		 */
 		OPTIONAL,
+		/**
+		 * A peer dependency.
+		 */
 		PEER
 	}
 
+	/**
+	 * An immutable list of {@link Package} objects.
+	 */
 	public sealed class PackageList : Object {
 		private Gee.List<Package> items;
 
@@ -2384,22 +2492,42 @@ namespace Frida {
 			this.items = items;
 		}
 
+		/**
+		 * Gets the number of packages in the list.
+		 *
+		 * @return the count
+		 */
 		public int size () {
 			return items.size;
 		}
 
+		/**
+		 * Gets the package at the given position.
+		 *
+		 * @param index zero-based position
+		 * @return the package
+		 */
 		public new Package get (int index) {
 			return items.get (index);
 		}
 	}
 
+	/**
+	 * Options for {@link PackageManager.search}.
+	 */
 	public class PackageSearchOptions : Object {
+		/**
+		 * The number of results to skip, for paging.
+		 */
 		public uint offset {
 			get;
 			set;
 			default = 0;
 		}
 
+		/**
+		 * The maximum number of results to return.
+		 */
 		public uint limit {
 			get;
 			set;
@@ -2407,12 +2535,21 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * The result of a {@link PackageManager.search}.
+	 */
 	public sealed class PackageSearchResult : Object {
+		/**
+		 * The packages on this page of results.
+		 */
 		public PackageList packages {
 			get;
 			construct;
 		}
 
+		/**
+		 * The total number of matching packages, across all pages.
+		 */
 		public uint total {
 			get;
 			construct;
@@ -2423,39 +2560,71 @@ namespace Frida {
 		}
 	}
 
+	/**
+	 * Options for {@link PackageManager.install}.
+	 */
 	public class PackageInstallOptions : Object {
 		internal Gee.List<string> specs = new Gee.ArrayList<string> ();
 		internal Gee.Set<PackageRole> omits = new Gee.HashSet<PackageRole> ();
 
+		/**
+		 * The project directory to install into, or null for the current
+		 * directory.
+		 */
 		public string? project_root {
 			get;
 			set;
 		}
 
+		/**
+		 * The role to record the installed packages under.
+		 */
 		public PackageRole role {
 			get;
 			set;
 			default = RUNTIME;
 		}
 
+		/**
+		 * Removes all package specs to install.
+		 */
 		public void clear_specs () {
 			specs.clear ();
 		}
 
+		/**
+		 * Adds a package spec to install, such as `foo` or `foo@1.2.3`.
+		 *
+		 * @param spec the package spec
+		 */
 		public void add_spec (string spec) {
 			specs.add (spec);
 		}
 
+		/**
+		 * Removes all omitted roles.
+		 */
 		public void clear_omits () {
 			omits.clear ();
 		}
 
+		/**
+		 * Omits dependencies of the given role from the installation.
+		 *
+		 * @param role the role to omit
+		 */
 		public void add_omit (PackageRole role) {
 			omits.add (role);
 		}
 	}
 
+	/**
+	 * The result of a {@link PackageManager.install}.
+	 */
 	public sealed class PackageInstallResult : Object {
+		/**
+		 * The packages that were installed.
+		 */
 		public PackageList packages {
 			get;
 			construct;
@@ -2548,7 +2717,7 @@ namespace Frida {
 		return string.joinv ("\n", modified_lines.to_array ()) + "\n";
 	}
 
-	private async Json.Reader load_json (File f, Cancellable? cancellable) throws Error, IOError {
+	private async Json.Reader load_json (File f, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 		Bytes b = yield FS.read_all_bytes (f, cancellable);
 		return parse_json (b);
 	}
@@ -2560,7 +2729,7 @@ namespace Frida {
 		} catch (GLib.Error e) {
 			throw new Error.PROTOCOL ("%s", e.message);
 		}
-		return new Json.Reader (p.get_root ());
+		return make_json_reader_taking_node (p.steal_root ());
 	}
 
 	private class SemverVersion {
@@ -2672,13 +2841,10 @@ namespace Frida {
 							is_potentially_numeric = false;
 					}
 
-					if (is_potentially_numeric) {
-						try {
-							parse_uint (id);
-						} catch (Error e) {
-							throw new Error.PROTOCOL ("Invalid numeric pre-release identifier '%s' in '%s': %s",
-								id, version, e.message);
-						}
+					if (is_potentially_numeric && id.length > 1 && id[0] == '0') {
+						throw new Error.PROTOCOL (
+							"Numeric pre-release identifier '%s' in '%s' must not have leading zeros",
+							id, version);
 					}
 				}
 			}
@@ -2754,10 +2920,12 @@ namespace Frida {
 				bool b_is_num = is_numeric_identifier (id_b);
 
 				if (a_is_num && b_is_num) {
-					var val_a = uint.parse (id_a);
-					var val_b = uint.parse (id_b);
-					if (val_a != val_b)
-						return val_a > val_b ? 1 : -1;
+					int len_cmp = id_a.length - id_b.length;
+					if (len_cmp != 0)
+						return len_cmp;
+					int digit_cmp = strcmp (id_a, id_b);
+					if (digit_cmp != 0)
+						return digit_cmp;
 				} else if (a_is_num) {
 					return -1;
 				} else if (b_is_num) {
@@ -3088,7 +3256,7 @@ namespace Frida {
 			this.root = root;
 		}
 
-		public async void feed (uint8[] data, Cancellable? cancellable) throws Error, IOError {
+		public async void feed (uint8[] data, Cancellable? cancellable) throws Error, Efni.Error, IOError {
 			int io_priority = Priority.DEFAULT;
 
 			size_t off = 0;

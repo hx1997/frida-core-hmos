@@ -9,8 +9,48 @@
 #  include <signal.h>
 # endif
 #endif
-#ifdef HAVE_GIOOPENSSL
+#if defined (HAVE_GIOAPPLE)
+# include <gioapple.h>
+#elif defined (HAVE_GIOOPENSSL)
 # include <gioopenssl.h>
+#endif
+#ifdef HAVE_PROSPERO
+# include "frida-prospero.h"
+# include <unistd.h>
+#endif
+
+#ifdef HAVE_PROSPERO
+
+FridaProsperoAgentArgs frida_prospero_agent_args = { .fifo_fd = -1 };
+
+int
+main (int argc, char * argv[], char * envp[])
+{
+  FridaProsperoAgentArgs * args = &frida_prospero_agent_args;
+  FridaProsperoInjectorState injector_state;
+  guint8 hello_byte = FRIDA_PROSPERO_HELLO_BYTE;
+  FridaUnloadPolicy unload_policy = FRIDA_UNLOAD_POLICY_IMMEDIATE;
+  guint8 policy_byte;
+  guint32 worker_id;
+
+  injector_state.fifo_fd = args->fifo_fd;
+  injector_state.agent_ctrlfd = args->agent_ctrlfd;
+  injector_state.mapped_range = &args->mapped_range;
+
+  write (injector_state.fifo_fd, &hello_byte, sizeof (hello_byte));
+
+  frida_agent_main (GSIZE_TO_POINTER (args->agent_parameters), &unload_policy, &injector_state);
+
+  policy_byte = unload_policy;
+  worker_id = gum_process_get_current_thread_id ();
+
+  write (injector_state.fifo_fd, &policy_byte, sizeof (policy_byte));
+  write (injector_state.fifo_fd, &worker_id, sizeof (worker_id));
+  close (injector_state.fifo_fd);
+
+  return 0;
+}
+
 #endif
 
 #include <sys/stat.h>
@@ -29,12 +69,16 @@ _frida_agent_environment_init (void)
   been_here = TRUE;
 #endif
 
-  gum_init_embedded ();
+#ifdef _MSC_VER
+  frida_libc_shim_init ();
+#endif
   gio_init ();
 
   g_thread_set_garbage_handler (_frida_agent_on_pending_thread_garbage, NULL);
 
-#ifdef HAVE_GIOOPENSSL
+#if defined (HAVE_GIOAPPLE)
+  g_io_module_apple_register ();
+#elif defined (HAVE_GIOOPENSSL)
   g_io_module_openssl_register ();
 #endif
 
@@ -54,18 +98,18 @@ void
 _frida_agent_environment_deinit (void)
 {
 #ifndef HAVE_MUSL
+  frida_libc_shim_prepare_to_deinit ();
+
   gum_shutdown ();
   gio_shutdown ();
   glib_shutdown ();
 
   gio_deinit ();
-  gum_deinit_embedded ();
 
   frida_run_atexit_handlers ();
 
-# ifdef HAVE_DARWIN
-  /* Do what frida_deinit_memory() does on the other platforms. */
-  gum_internal_heap_unref ();
+# if defined (_MSC_VER) || defined (HAVE_DARWIN)
+  frida_libc_shim_deinit ();
 # endif
 #endif
 }

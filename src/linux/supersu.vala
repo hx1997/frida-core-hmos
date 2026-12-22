@@ -1,3 +1,5 @@
+using Efni;
+
 [CCode (gir_namespace = "FridaSuperSU", gir_version = "1.0")]
 namespace Frida.SuperSU {
 	public async Process spawn (string working_directory, string[] argv, string[]? envp = null, bool capture_output = false,
@@ -174,7 +176,7 @@ namespace Frida.SuperSU {
 		private async string? establish (string address, Cancellable? cancellable) throws Error, IOError {
 			try {
 				var client = new SocketClient ();
-				connection = yield client.connect_async (new UnixSocketAddress.with_type (address, -1, ABSTRACT),
+				connection = yield client.connect_async (new UnixSocketAddress.with_type (address.to_utf8 (), ABSTRACT),
 					cancellable);
 
 				input = new DataInputStream (connection.get_input_stream ());

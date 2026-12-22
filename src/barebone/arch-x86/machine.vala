@@ -1,7 +1,9 @@
+using Efni;
+
 [CCode (gir_namespace = "FridaBarebone", gir_version = "1.0")]
 namespace Frida.Barebone {
 	public sealed class IA32Machine : Object, Machine {
-		public override GDB.Client gdb {
+		public override Debugger debugger {
 			get;
 			set;
 		}
@@ -14,43 +16,198 @@ namespace Frida.Barebone {
 			get { return "small"; }
 		}
 
-		public IA32Machine (GDB.Client gdb) {
-			Object (gdb: gdb);
+		public PhysicalMemory? physical_memory {
+			get {
+				return page_tables.physical_memory;
+			}
+			set {
+				page_tables.physical_memory = value;
+			}
 		}
 
-		public async size_t query_page_size (Cancellable? cancellable) throws Error, IOError {
+		private X86PageTables page_tables;
+
+		public IA32Machine (Debugger debugger) {
+			Object (debugger: debugger);
+
+			page_tables = new X86PageTables (debugger);
+		}
+
+		public async size_t query_page_size (Cancellable? cancellable) throws Efni.Error, IOError {
 			return 4096;
 		}
 
+		public uint arguments_in_registers = 0;
+		public uint64 call_landing_zone = 0;
+
+		private const string[] ARGUMENT_REGISTERS = { "eax", "edx", "ecx" };
+
+		private const uint64 CODE_SELECTOR_PRIVILEGE = 3;
+		private const uint64 USER_PRIVILEGE = 3;
+		private const int64 LANDING_TIMEOUT_USEC = 60000000;
+
+		public async uint query_exception_level (Cancellable? cancellable) throws Efni.Error, IOError {
+			DebuggerException? exception = debugger.exception;
+			if (exception == null)
+				throw new Efni.Error.INVALID_OPERATION ("Unable to query in current state");
+			DebuggerThread thread = exception.thread;
+
+			var cs = yield thread.read_register ("cs", cancellable);
+
+			return ((cs & CODE_SELECTOR_PRIVILEGE) == USER_PRIVILEGE) ? 0 : 1;
+		}
+
 		public async void enumerate_ranges (Gum.PageProtection prot, FoundRangeFunc func, Cancellable? cancellable)
-				throws Error, IOError {
-			throw_not_supported ();
+				throws Efni.Error, IOError {
+			foreach (RangeDetails r in coalesce_ranges (yield page_tables.collect_ranges (cancellable))) {
+				if ((r.protection & prot) != prot)
+					continue;
+				if (!func (r))
+					return;
+			}
 		}
 
-		public async Allocation allocate_pages (uint64 physical_address, uint num_pages, Cancellable? cancellable)
-				throws Error, IOError {
-			throw_not_supported ();
+		public async Allocation allocate_pages (Gee.List<uint64?> physical_addresses, Cancellable? cancellable)
+				throws Efni.Error, IOError {
+			return yield page_tables.map (physical_addresses, cancellable);
 		}
 
+		public async void protect_pages (uint64 virtual_address, size_t size, Gum.PageProtection prot,
+				Cancellable? cancellable) throws Efni.Error, IOError {
+			yield page_tables.protect (virtual_address, size, prot, cancellable);
+		}
+
+		// Read the memory and do the match here. A script asks about small ranges, thus a scanner in
+		// the guest would cost more round trips than it saves.
 		public async Gee.List<uint64?> scan_ranges (Gee.List<Gum.MemoryRange?> ranges, MatchPattern pattern, uint max_matches,
-				Cancellable? cancellable) throws Error, IOError {
-			throw_not_supported ();
+				Cancellable? cancellable) throws Efni.Error, IOError {
+			var matches = new Gee.ArrayList<uint64?> ();
+
+			foreach (Gum.MemoryRange r in ranges) {
+				uint64 end = r.base_address + r.size;
+				uint64 cursor = r.base_address;
+				while (cursor + pattern.size <= end) {
+					size_t chunk_size = (size_t) uint64.min (SCAN_CHUNK_SIZE, end - cursor);
+
+					// A range from a script can include memory that the guest paged out.
+					Bytes chunk;
+					try {
+						chunk = yield debugger.read_byte_array (cursor, chunk_size, cancellable);
+					} catch (Efni.Error e) {
+						cursor += chunk_size;
+						continue;
+					}
+
+					uint64 chunk_start = cursor;
+					find_pattern_matches (pattern, chunk.get_data (), max_matches - matches.size, offset => {
+						matches.add (chunk_start + offset);
+					});
+					if (matches.size == max_matches)
+						return matches;
+
+					cursor += chunk_size - (pattern.size - 1);
+				}
+			}
+
+			return matches;
 		}
 
-		public void apply_relocation (Gum.ElfRelocationDetails r, uint64 base_va, Buffer relocated) throws Error {
-			throw_not_supported ();
+		// This size is large enough to make the read longer than the round trip, and small enough to
+		// keep the overlap at the boundaries small.
+		private const size_t SCAN_CHUNK_SIZE = 256 * 1024;
+
+		public void apply_relocation (Gum.ElfRelocationDetails r, uint64 base_va, Buffer relocated) throws Efni.Error {
+			Gum.ElfIA32Relocation type = (Gum.ElfIA32Relocation) r.type;
+			switch (type) {
+				case NONE:
+					break;
+				case @32:
+				case RELATIVE:
+					// The in-place value is already the link-time target, the image being linked
+					// at zero and loaded as a unit.
+					relocated.write_uint32 ((size_t) r.address,
+						(uint32) (base_va + relocated.read_uint32 ((size_t) r.address)));
+					break;
+				case PC32:
+				case PLT32:
+				case GOTPC:
+				case GOTOFF:
+					// Both ends of the displacement move by the same amount.
+					break;
+				default:
+					throw new Efni.Error.NOT_SUPPORTED ("Unsupported relocation type: %s",
+						Efni.Marshal.enum_to_nick<Gum.ElfIA32Relocation> (type));
+			}
 		}
 
-		public async uint64 invoke (uint64 impl, uint64[] args, uint64 landing_zone, Cancellable? cancellable)
-				throws Error, IOError {
-			throw_not_supported ();
+		public async uint64 invoke (uint64 impl, uint64[] args, Cancellable? cancellable) throws Efni.Error, IOError {
+			bool was_running = debugger.state != STOPPED;
+			if (was_running)
+				yield debugger.stop (cancellable);
+
+			DebuggerThread thread = debugger.exception.thread;
+			Gee.Map<string, Variant> saved_regs = yield thread.read_registers (cancellable);
+
+			var regs = new Gee.HashMap<string, Variant> ();
+			regs.set_all (saved_regs);
+
+			uint64 landing_zone = (call_landing_zone != 0) ? call_landing_zone : saved_regs["eip"].get_uint64 ();
+
+			uint in_registers = uint.min (arguments_in_registers, args.length);
+			uint on_stack = args.length - in_registers;
+
+			uint64 sp = saved_regs["esp"].get_uint64 () - ((1 + on_stack) * 4);
+			sp = (sp & ~15ULL) - 4;
+
+			var builder = debugger.make_buffer_builder ();
+			builder.append_uint32 ((uint32) landing_zone);
+			for (uint i = in_registers; i != args.length; i++)
+				builder.append_uint32 ((uint32) args[i]);
+			yield debugger.write_byte_array (sp, builder.build (), cancellable);
+
+			for (uint i = 0; i != in_registers; i++)
+				regs[ARGUMENT_REGISTERS[i]] = args[i];
+			regs["eip"] = impl;
+			regs["esp"] = sp;
+			yield thread.write_registers (regs, cancellable);
+
+			// The rest of the kernel also runs through this return address. Thus arrival is not
+			// sufficient: only our call returns on the stack that we supplied.
+			// The position in the stack depends on the callee, which can remove the arguments.
+			uint64 first_landing_sp = sp + 4;
+			uint64 last_landing_sp = sp + ((1 + args.length) * 4);
+			DebuggerBreakpoint bp = yield debugger.add_breakpoint (SOFT, landing_zone, 1, cancellable);
+			DebuggerException ex = null;
+			int64 deadline = get_monotonic_time () + LANDING_TIMEOUT_USEC;
+			while (true) {
+				if (get_monotonic_time () >= deadline)
+					throw new Efni.Error.TIMED_OUT ("Timed out waiting for the call to return");
+
+				ex = yield debugger.continue_until_exception (cancellable);
+				if (ex.breakpoint != bp)
+					continue;
+				uint64 landed_sp = yield ex.thread.read_register ("esp", cancellable);
+				if (landed_sp >= first_landing_sp && landed_sp <= last_landing_sp)
+					break;
+			}
+			yield bp.remove (cancellable);
+
+			DebuggerThread landed = ex.thread;
+			uint64 retval = yield landed.read_register ("eax", cancellable);
+
+			yield landed.write_registers (saved_regs, cancellable);
+
+			if (was_running)
+				yield debugger.resume (cancellable);
+
+			return retval;
 		}
 
-		public async CallFrame load_call_frame (GDB.Thread thread, uint arity, Cancellable? cancellable) throws Error, IOError {
+		public async CallFrame load_call_frame (DebuggerThread thread, uint arity, Cancellable? cancellable) throws Efni.Error, IOError {
 			var regs = yield thread.read_registers (cancellable);
 
 			uint64 original_esp = regs["esp"].get_uint64 ();
-			var stack = yield gdb.read_buffer (original_esp, (1 + arity) * 4, cancellable);
+			var stack = yield debugger.read_buffer (original_esp, (1 + arity) * 4, cancellable);
 
 			return new IA32CallFrame (thread, regs, stack, original_esp);
 		}
@@ -64,7 +221,7 @@ namespace Frida.Barebone {
 				get { return regs; }
 			}
 
-			private GDB.Thread thread;
+			private DebuggerThread thread;
 
 			private Gee.Map<string, Variant> regs;
 
@@ -77,7 +234,7 @@ namespace Frida.Barebone {
 				MODIFIED
 			}
 
-			public IA32CallFrame (GDB.Thread thread, Gee.Map<string, Variant> regs, Buffer stack, uint64 original_esp) {
+			public IA32CallFrame (DebuggerThread thread, Gee.Map<string, Variant> regs, Buffer stack, uint64 original_esp) {
 				this.thread = thread;
 
 				this.regs = regs;
@@ -135,12 +292,12 @@ namespace Frida.Barebone {
 				stack_state = MODIFIED;
 			}
 
-			public async void commit (Cancellable? cancellable) throws Error, IOError {
+			public async void commit (Cancellable? cancellable) throws Efni.Error, IOError {
 				if (regs.get_data<bool> ("dirty"))
 					yield thread.write_registers (regs, cancellable);
 
 				if (stack_state == MODIFIED)
-					yield thread.client.write_byte_array (original_esp, stack.bytes, cancellable);
+					yield thread.debugger.write_byte_array (original_esp, stack.bytes, cancellable);
 			}
 		}
 
@@ -153,8 +310,12 @@ namespace Frida.Barebone {
 		}
 
 		public async InlineHook create_inline_hook (uint64 target, uint64 handler, Allocator allocator, Cancellable? cancellable)
-				throws Error, IOError {
-			throw_not_supported ();
+				throws Efni.Error, IOError {
+			return yield X86InlineHook.create (target, handler, IA32, allocator, debugger, cancellable);
+		}
+
+		public override async uint64 translate_address (uint64 va, Cancellable? cancellable) throws Efni.Error, IOError {
+			return yield page_tables.translate (va, cancellable);
 		}
 	}
 }

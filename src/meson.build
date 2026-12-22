@@ -1,15 +1,16 @@
 base_sources = [
   'frida.vala',
+  'linux-kernel-image.vala',
+  'xnu-kernelcache.vala',
   'frida-glue.c',
   'package-manager.vala',
+  'binary-metadata.vala',
   'control-service.vala',
   'portal-service.vala',
   'host-session-service.vala',
   'agent-container.vala',
-  'gdb.vala',
+  'adb.vala',
   'system.vala',
-  'file-monitor.vala',
-  'async-task.vala',
 ]
 
 if host_os_family == 'darwin'
@@ -28,6 +29,40 @@ backend_vala_args = []
 backend_vala_args_private = []
 backend_libs = []
 backend_deps = []
+
+if host_os == 'android' or have_droidy_backend or have_barebone_backend
+  subdir('android-helper')
+
+  helpers_native_prefix = 'linux' / 'helpers' / 'artifacts' / 'native'
+  fs = import('fs')
+  android_data = custom_target('frida-data-android',
+    input: [
+      'android.resources',
+      android_helper_dex,
+      fs.copyfile(helpers_native_prefix / 'x86' / 'zymbiote.elf', 'zymbiote-x86.elf'),
+      fs.copyfile(helpers_native_prefix / 'x86_64' / 'zymbiote.elf', 'zymbiote-x86_64.elf'),
+      fs.copyfile(helpers_native_prefix / 'arm' / 'zymbiote.elf', 'zymbiote-arm.elf'),
+      fs.copyfile(helpers_native_prefix / 'arm64' / 'zymbiote.elf', 'zymbiote-arm64.elf'),
+    ],
+    output: [
+      'frida-data-android.vapi',
+      'frida-data-android.h',
+      'frida-data-android.c',
+      'frida-data-android-blob' + resource_blob_extension,
+    ],
+    command: [
+      resource_compiler_cmd_array,
+      '-c', '@INPUT0@',
+      '-o', meson.current_build_dir() / 'frida-data-android',
+      '@INPUT1@',
+      '@INPUT2@',
+      '@INPUT3@',
+      '@INPUT4@',
+      '@INPUT5@',
+    ],
+  )
+  backend_sources += [android_data]
+endif
 
 if have_local_backend
   post_process_helper = post_process + ['executable', 're.frida.Helper']
@@ -65,6 +100,34 @@ if have_local_backend
     ]
     backend_vala_args += '--pkg=frida-gum-windows-1.0'
 
+    if host_is_ohos
+      subdir('linux' / 'agent' / 'system-server')
+
+      #backend_vala_args_private += frida_selinux_vala_args
+      #backend_libs += frida_selinux
+      #backend_deps += frida_selinux_dep
+
+      android_data = custom_target('frida-data-android',
+        input: [
+          'linux' / 'frida-android.resources',
+          system_server_js,
+        ],
+        output: [
+          'frida-data-android.vapi',
+          'frida-data-android.h',
+          'frida-data-android.c',
+          'frida-data-android-blob' + resource_blob_extension,
+        ],
+        command: [
+          resource_compiler_cmd_array,
+          '-c', '@INPUT0@',
+          '-o', meson.current_build_dir() / 'frida-data-android',
+          '@INPUT1@',
+        ],
+      )
+      backend_sources += [android_data]
+    endif
+
     helper_backend_sources = [
       'windows' / 'frida-helper-backend.vala',
       'windows' / 'frida-helper-backend-glue.c',
@@ -78,7 +141,7 @@ if have_local_backend
     helper_backend = static_library('frida-helper-backend', helper_backend_sources,
       vala_args: helper_backend_vala_args,
       c_args: frida_component_cflags,
-      dependencies: [gio_dep, gee_dep, gum_dep, base_dep],
+      dependencies: [gio_dep, gee_dep, gum_dep, base_dep, pipe_dep],
     )
     backend_libs += helper_backend
 
@@ -97,11 +160,28 @@ if have_local_backend
       output: helper_name,
       command: post_process_helper,
       build_by_default: true,
-      install: get_option('assets') == 'installed',
+      install: assets_mode == 'installed',
       install_dir: asset_dir,
     )
 
-    if get_option('assets') == 'embedded'
+    if assets_mode == 'installed'
+      # frida-gum already has install_data() rules for these, but
+      # releng/meson_make installs with --skip-subprojects when
+      # default_library=shared (to keep other subproject artifacts
+      # like capstone out of the prefix), so re-install them here
+      # alongside the agent / helper where host sessions look for
+      # them at runtime.
+      install_data(
+        gum_dep.get_variable('frida_dbghelp_prefix') / host_abi / 'dbghelp.dll',
+        install_dir: asset_dir,
+      )
+      install_data(
+        gum_dep.get_variable('frida_symsrv_prefix') / host_abi / 'symsrv.dll',
+        install_dir: asset_dir,
+      )
+    endif
+
+    if assets_mode == 'embedded'
       if helper_modern == 'auto'
         helper_modern = host_is_modern ? helper : ''
       endif
@@ -167,7 +247,7 @@ if have_local_backend
       'darwin' / 'policy-softener.vala',
       'darwin' / 'policy-softener-glue.c',
     ]
-    if host_os in ['macos', 'ios', 'tvos']
+    if host_os in ['macos', 'ios', 'tvos', 'xros']
       helper_backend_sources += [
         'darwin' / 'frida-helper-backend.vala',
         'darwin' / 'frida-helper-backend-glue.m',
@@ -179,7 +259,7 @@ if have_local_backend
         'darwin' / 'frida-helper-null-backend.vala',
       ]
     endif
-    if host_os in ['ios', 'tvos']
+    if host_os in ['ios', 'tvos', 'xros']
       helper_backend_sources += [
         'darwin' / 'springboard.m',
         'darwin' / 'substituted-client.c',
@@ -222,7 +302,7 @@ if have_local_backend
       override_options: ['b_asneeded=false'],
     )
 
-    need_universal_helper = get_option('assets') == 'installed' and helper_compat != ''
+    need_universal_helper = assets_mode == 'installed' and helper_compat != ''
 
     helper = custom_target('frida-helper',
       input: [
@@ -232,7 +312,7 @@ if have_local_backend
       output: need_universal_helper ? f'@helper_name@-@host_abi@' : helper_name,
       command: post_process_helper + '@INPUT1@',
       build_by_default: true,
-      install: get_option('assets') == 'installed' and not need_universal_helper,
+      install: assets_mode == 'installed' and not need_universal_helper,
       install_dir: asset_dir,
     )
 
@@ -253,7 +333,7 @@ if have_local_backend
       )
     endif
 
-    if get_option('assets') == 'embedded'
+    if assets_mode == 'embedded'
       if helper_modern == 'auto'
         helper_modern = host_is_modern ? helper : ''
       endif
@@ -279,46 +359,37 @@ if have_local_backend
 
   if host_os_family == 'linux'
     backend_sources += [
-      'linux' / 'linux-host-session.vala',
+      'linux' / (host_is_ohos ? 'hmos-host-session.vala' : 'linux-host-session.vala'),
       'linux' / 'linjector.vala',
       'linux' / 'linjector-glue.c',
       'linux' / 'frida-helper-process.vala',
       'linux' / 'supersu.vala',
     ]
 
-    #if host_os == 'android'
-      subdir('linux' / 'agent' / 'system-server')
-
-      #backend_vala_args_private += frida_selinux_vala_args
-      #backend_libs += frida_selinux
-      #backend_deps += frida_selinux_dep
-
-      android_data = custom_target('frida-data-android',
-        input: [
-          'linux' / 'frida-android.resources',
-          system_server_js,
-        ],
-        output: [
-          'frida-data-android.vapi',
-          'frida-data-android.h',
-          'frida-data-android.c',
-          'frida-data-android-blob' + resource_blob_extension,
-        ],
-        command: [
-          resource_compiler_cmd_array,
-          '-c', '@INPUT0@',
-          '-o', meson.current_build_dir() / 'frida-data-android',
-          '@INPUT1@',
-        ],
-      )
-      backend_sources += [android_data]
-    #endif
+    if host_os == 'android'
+      backend_vala_args_private += [
+        '--pkg=frida-gum-android-1.0',
+        '--pkg=android',
+        '--pkg=jni',
+        frida_selinux_vala_args,
+      ]
+      backend_libs += frida_selinux
+      backend_deps += frida_selinux_dep
+    endif
 
     helper_backend_sources = [
       'linux' / 'frida-helper-backend.vala',
       'linux' / 'frida-helper-backend-glue.c',
       'linux' / 'frida-helper-backend-types.c',
       'linux' / 'frida-helper-types.vala',
+      'linux' / 'spawn-gater.vala',
+      'linux' / 'activity-sampler.vala',
+      'linux' / 'syscall-tracer.vala',
+      'linux' / 'symbol-resolver.vala',
+      'linux' / 'proc-maps.vala',
+      'linux' / 'mapped-agent.vala',
+      'linux' / 'proc-mem-injector.vala',
+      'linux' / 'kernel-injector.vala',
     ]
     if host_abi == 'armhf'
       host_lowlevel_abi = 'arm'
@@ -330,18 +401,25 @@ if have_local_backend
     elif host_lowlevel_abi == 'arm64' and host_machine.endian() == 'big'
       host_lowlevel_abi = 'arm64be'
     endif
-    fs = import('fs')
+    bpf_arch_map = {
+      'armhf': 'arm',
+      'armv6kz': 'arm',
+      'armbe8': 'armbe',
+      'arm64beilp32': 'arm64be',
+    }
+    bpf_arch = bpf_arch_map.get(host_abi, host_abi)
+    helpers_artifacts_dir = 'linux' / 'helpers' / 'artifacts'
+    helpers_native_dir = helpers_artifacts_dir / 'native' / host_lowlevel_abi
+    helpers_bpf_noarch_dir = helpers_artifacts_dir / 'bpf' / ('noarch-' + host_machine.endian())
+    helpers_bpf_arch_dir = helpers_artifacts_dir / 'bpf' / bpf_arch
     helper_backend_data = custom_target('frida-data-helper-backend',
       input: [
         'linux' / 'frida-helper-backend.resources',
-        fs.copyfile(
-          'linux' / 'helpers' / f'bootstrapper-@host_lowlevel_abi@.bin',
-          'bootstrapper.bin',
-        ),
-        fs.copyfile(
-          'linux' / 'helpers' / f'loader-@host_lowlevel_abi@.bin',
-          'loader.bin',
-        ),
+        helpers_native_dir / 'bootstrapper.bin',
+        helpers_native_dir / 'loader.bin',
+        helpers_bpf_noarch_dir  / 'activity-sampler.elf',
+        helpers_bpf_arch_dir  / 'spawn-gater.elf',
+        helpers_bpf_arch_dir  / 'syscall-tracer.elf',
       ],
       output: [
         'frida-data-helper-backend.vapi',
@@ -355,11 +433,16 @@ if have_local_backend
         '-o', meson.current_build_dir() / 'frida-data-helper-backend',
         '@INPUT1@',
         '@INPUT2@',
+        '@INPUT3@',
+        '@INPUT4@',
+        '@INPUT5@',
       ],
     )
     helper_backend_sources += [helper_backend_data]
+    helper_backend_extra_vala_args = []
     helper_backend_extra_deps = []
     if host_os == 'android'
+      helper_backend_extra_vala_args += frida_selinux_vala_args
       helper_backend_extra_deps += [frida_selinux_dep]
     endif
     helper_backend_vala_args = [
@@ -372,8 +455,9 @@ if have_local_backend
       vala_args: [
         helper_backend_vala_args,
         '--pkg=linux',
-        '--pkg=linux-system',
+        '--pkg=frida-linux',
         '--pkg=frida-gum-linux-1.0',
+        helper_backend_extra_vala_args,
       ],
       dependencies: [gio_dep, gio_unix_dep, gee_dep, gum_dep, base_dep] + helper_backend_extra_deps,
     )
@@ -399,11 +483,11 @@ if have_local_backend
       output: helper_name,
       command: post_process_helper,
       build_by_default: true,
-      install: get_option('assets') == 'installed',
+      install: assets_mode == 'installed',
       install_dir: asset_dir,
     )
 
-    if get_option('assets') == 'embedded'
+    if assets_mode == 'embedded'
       if helper_modern == 'auto'
         helper_modern = host_is_modern ? helper : ''
       endif
@@ -436,12 +520,17 @@ if have_local_backend
   endif
 
   if host_os_family == 'freebsd'
-    backend_sources += [
-      'freebsd' / 'freebsd-host-session.vala',
-      'freebsd' / 'binjector.vala',
-      'freebsd' / 'binjector-glue.c',
-    ]
-    backend_vala_args_private += '--pkg=frida-gum-freebsd-1.0'
+    backend_sources += 'freebsd' / 'freebsd-host-session.vala'
+    if host_is_prospero
+      backend_sources += 'prospero' / 'binjector.vala'
+      backend_vala_args_private += '--pkg=prospero'
+    else
+      backend_sources += [
+        'freebsd' / 'binjector.vala',
+        'freebsd' / 'binjector-glue.c',
+      ]
+    endif
+    backend_vala_args_private += ['--pkg=frida-gum-freebsd-1.0', '--pkg=freebsd', '--pkg=posix']
   endif
 
   if host_os_family == 'qnx'
@@ -452,7 +541,7 @@ if have_local_backend
     ]
   endif
 
-  if get_option('assets') == 'embedded'
+  if assets_mode == 'embedded'
     if agent_modern == 'auto'
       agent_modern = host_is_modern ? agent : ''
     endif
@@ -500,72 +589,77 @@ if have_local_backend
   endif
 endif
 
+if have_simmy_backend
+  backend_sources += [
+    'simmy' / 'simmy-host-session.vala',
+    'simmy' / 'simmy-host-session-glue.m',
+    'simmy' / 'text-plist.vala',
+  ]
+
+  simmy_data = custom_target('frida-data-simmy',
+    input: [
+      'simmy' / 'frida-simmy.resources',
+      'simmy' / 'agent' / 'springboard.js',
+    ],
+    output: [
+      'frida-data-simmy.vapi',
+      'frida-data-simmy.h',
+      'frida-data-simmy.c',
+      'frida-data-simmy-blob' + resource_blob_extension,
+    ],
+    command: [
+      resource_compiler_cmd_array,
+      '-c', '@INPUT0@',
+      '-o', meson.current_build_dir() / 'frida-data-simmy',
+      '@INPUT1@',
+    ],
+  )
+  backend_sources += [simmy_data]
+endif
+
 if have_fruity_backend
   backend_sources += [
     'fruity' / 'fruity-host-session.vala',
-    'fruity' / 'device-monitor.vala',
-    'fruity' / 'xpc.vala',
-    'fruity' / 'dtx.vala',
-    'fruity' / 'lockdown.vala',
-    'fruity' / 'installation-proxy.vala',
-    'fruity' / 'springboard-services.vala',
-    'fruity' / 'lldb.vala',
     'fruity' / 'injector.vala',
-    'fruity' / 'usbmux.vala',
-    'fruity' / 'dns.vala',
-    'fruity' / 'keyed-archive.vala',
-    'fruity' / 'plist.vala',
-    'fruity' / 'plist-service.vala',
-    'fruity' / 'opack.vala',
-    'fruity' / 'network-stack.vala',
-    'fruity' / 'usb.vala',
-    'fruity' / 'ncm.vala',
   ]
+  backend_deps += idun_dep
 
-  if host_os_family == 'windows'
-    backend_sources += 'fruity' / 'device-monitor-windows.vala'
-  elif host_os == 'macos'
-    backend_sources += 'fruity' / 'device-monitor-macos.vala'
-  elif host_os == 'linux'
-    backend_sources += 'fruity' / 'device-monitor-linux.vala'
-  endif
+  if have_idund
+    idund = custom_target('frida-idund',
+      input: idund_raw,
+      output: 'idund' + exe_suffix,
+      command: post_process + ['executable', 're.frida.Idund'],
+      install: assets_mode == 'installed',
+      install_dir: get_option('libdir') / frida_libdir_name / 'plugins',
+    )
 
-  if host_os_family == 'windows'
-    backend_sources += 'fruity' / 'device-monitor-windows.c'
-  elif host_os_family == 'darwin'
-    backend_sources += 'fruity' / 'device-monitor-darwin.m'
-  else
-    backend_sources += 'fruity' / 'device-monitor-unix.c'
-  endif
-
-  backend_deps += openssl_dep
-  backend_vala_args += [
-    '--pkg=libnghttp2',
-    '--pkg=libngtcp2',
-    '--pkg=libngtcp2_crypto_quictls',
-    '--pkg=libusb-1.0',
-    '--pkg=lwip',
-    '--pkg=openssl',
-  ]
-  if host_os_family == 'windows'
-    backend_vala_args += '--pkg=windows-windns'
-  elif host_os_family == 'darwin'
-    backend_vala_args += [
-      '--pkg=darwin-xnu',
-      '--pkg=darwin-xpc',
-      '--pkg=darwin-gcd',
-      '--pkg=corefoundation',
-    ]
-  endif
-  if host_os_family == 'linux'
-    backend_vala_args += '--pkg=linux'
+    if assets_mode == 'embedded'
+      idund_data = custom_target('frida-data-idund',
+        input: [
+          'fruity' / 'idund.resources',
+          idund,
+        ],
+        output: [
+          'frida-data-idund.vapi',
+          'frida-data-idund.h',
+          'frida-data-idund.c',
+          'frida-data-idund-blob' + resource_blob_extension,
+        ],
+        command: [
+          resource_compiler_cmd_array,
+          '-c', '@INPUT0@',
+          '-o', meson.current_build_dir() / 'frida-data-idund',
+          '@INPUT1@',
+        ],
+      )
+      backend_sources += [idund_data]
+    endif
   endif
 endif
 
 if have_droidy_backend
   backend_sources += [
     'droidy' / 'droidy-host-session.vala',
-    'droidy' / 'droidy-client.vala',
     'droidy' / 'jdwp.vala',
     'droidy' / 'injector.vala',
     'droidy' / 'axml.vala',
@@ -582,19 +676,53 @@ if have_barebone_backend
   subdir('barebone')
 endif
 
+icons_data = custom_target('frida-data-icons',
+  input: [
+    'icons.resources',
+    'icons' / 'local.png',
+    'icons' / 'simmy.png',
+    'icons' / 'fruity-network.png',
+    'icons' / 'droidy.png',
+    'icons' / 'socket.png',
+    'icons' / 'barebone.png',
+    'icons' / 'portal.png',
+  ],
+  output: [
+    'frida-data-icons.vapi',
+    'frida-data-icons.h',
+    'frida-data-icons.c',
+    'frida-data-icons-blob' + resource_blob_extension,
+  ],
+  command: [
+    resource_compiler_cmd_array,
+    '-c', '@INPUT0@',
+    '-o', meson.current_build_dir() / 'frida-data-icons',
+    '@INPUT1@',
+    '@INPUT2@',
+    '@INPUT3@',
+    '@INPUT4@',
+    '@INPUT5@',
+    '@INPUT6@',
+    '@INPUT7@',
+  ],
+)
+backend_sources += [icons_data]
+
 if host_os_family != 'windows'
   backend_vala_args_private += '--pkg=posix'
 endif
+
+core_extra_link_depends = []
 
 subdir('compiler')
 
 core_sources = base_sources + backend_sources + compiler_sources
 
-internal_libs = [base, netif, pipe] + backend_libs
+internal_libs = [base, netif, pipe] + backend_libs + efni_libs + idun_libs
 internal_deps = [base_dep, netif_dep, pipe_dep]
 
 if host_os_family == 'windows'
-  gio_platform_vala_args = ['--pkg=gio-windows-2.0']
+  gio_platform_vala_args = ['--pkg=gio-windows-2.0', '--pkg=gio-unix-2.0']
   backend_deps += gio_windows_dep
 else
   gio_platform_vala_args = ['--pkg=gio-unix-2.0']
@@ -625,8 +753,40 @@ core_vala_args = [
 
 core_gir_name = f'Frida-@api_version@.gir'
 
-core = library('frida-core', core_sources,
+if is_shared
+  core_lib_name = f'frida-core-@api_version@'
+else
+  core_lib_name = 'frida-core'
+endif
+
+core_extra_link_args = backend_libs_private
+core_link_whole = []
+if is_shared
+  core_link_whole += base
+  symbol_map_outdir = meson.current_build_dir()
+  run_command(python, files('api' / 'generate.py'),
+    '--output=symbol-maps',
+    symbol_map_outdir,
+    check: true,
+  )
+  if host_os_family == 'windows'
+    if host_toolchain == 'microsoft'
+      foreach sym : ['frida_init', 'frida_init_with_runtime', 'frida_shutdown', 'frida_deinit',
+                     'frida_get_main_context', 'frida_unref', 'frida_version', 'frida_version_string']
+        core_extra_link_args += '/EXPORT:' + sym
+      endforeach
+    else
+      core_extra_link_args += '-Wl,--retain-symbols-file,' + symbol_map_outdir / 'frida-core.symbols'
+    endif
+  elif host_os_family != 'darwin'
+    core_extra_link_args += '-Wl,--version-script,' + symbol_map_outdir / 'frida-core.version'
+  endif
+endif
+
+core = library(core_lib_name, core_sources,
   c_args: frida_component_cflags,
+  vala_header: 'frida-core.h',
+  vala_vapi: 'frida-core.vapi',
   vala_args: [
     core_vala_args,
     backend_vala_args_private,
@@ -636,17 +796,28 @@ core = library('frida-core', core_sources,
     '--pkg=libsoup-3.0',
   ],
   vala_gir: core_gir_name,
-  link_args: backend_libs_private,
+  link_args: core_extra_link_args,
+  link_depends: core_extra_link_depends,
   link_with: backend_libs,
+  link_whole: core_link_whole,
   dependencies: core_deps + internal_deps,
+  install: is_shared,
 )
 
-core_dep = declare_dependency(
-  include_directories: include_directories('.'),
-  link_args: backend_libs_private,
-  link_with: [core] + backend_libs,
-  dependencies: [gio_dep, gee_dep, json_glib_dep, gum_dep] + backend_deps + internal_deps,
-)
+if is_shared
+  core_dep = declare_dependency(
+    include_directories: include_directories('.'),
+    link_with: [core] + backend_libs,
+    dependencies: [gio_dep, gee_dep, json_glib_dep, gum_dep] + backend_deps + internal_deps,
+  )
+else
+  core_dep = declare_dependency(
+    include_directories: include_directories('.'),
+    link_args: backend_libs_private,
+    link_with: [core] + backend_libs,
+    dependencies: [gio_dep, gee_dep, json_glib_dep, gum_dep] + backend_deps + internal_deps,
+  )
+endif
 
 core_build_dir = meson.current_build_dir()
 subdir('api')

@@ -1,6 +1,7 @@
 gadget_sources = [
   'gadget.vala',
   'gadget-glue.c',
+  binary_metadata_sources['frida-gadget'],
 ]
 
 if host_os_family == 'darwin'
@@ -26,7 +27,13 @@ endif
 
 if host_os_family == 'darwin'
   extra_objc_args += '-fobjc-arc'
-  extra_link_args += '-Wl,-framework,Foundation'
+  extra_link_args += [
+    '-Wl,-framework,Foundation',
+    f'-Wl,-current_version,@frida_major_version@.@frida_minor_version@.@frida_micro_version@',
+  ]
+endif
+if host_os == 'macos'
+  extra_link_args += '-Wl,-framework,CoreServices'
 endif
 
 if host_os == 'android'
@@ -45,7 +52,7 @@ elif host_os_family == 'darwin'
   extra_link_args += '-Wl,-exported_symbols_list,' + meson.current_source_dir() / symlist
   extra_link_depends += symlist
 else
-  symscript = 'frida-gadget.version'
+  symscript = (libc == 'glibc') ? 'frida-gadget-glibc.version' : 'frida-gadget.version'
   extra_link_args += '-Wl,--version-script,' + meson.current_source_dir() / symscript
   extra_link_depends += symscript
 endif
@@ -53,6 +60,10 @@ endif
 if host_os_family in ['linux', 'qnx']
   # For our libc shim to be effective.
   extra_link_args += ['-Wl,-Bsymbolic']
+endif
+
+if host_is_prospero
+  extra_link_args += [prospero_crt_link_args, '-Wl,--defsym=main=0']
 endif
 
 raw_gadget = shared_library('frida-gadget-raw', gadget_sources,
@@ -69,12 +80,12 @@ raw_gadget = shared_library('frida-gadget-raw', gadget_sources,
 )
 
 operations = [
-  '--move', 'constructor', 'frida_init_memory', 'first',
+  '--move', 'constructor', 'frida_libc_shim_init', 'first',
   '--move', 'constructor', 'frida_on_load', 'last',
 ]
 if host_os_family != 'darwin'
   operations += [
-    '--move', 'destructor', 'frida_deinit_memory', 'first',
+    '--move', 'destructor', 'frida_libc_shim_deinit', 'first',
     '--move', 'destructor', 'frida_on_unload', 'last',
   ]
 endif

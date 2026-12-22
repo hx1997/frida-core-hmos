@@ -1,7 +1,9 @@
 #include "frida-core.h"
 
 #include <gum/gum.h>
-#ifdef HAVE_GIOOPENSSL
+#if defined (HAVE_GIOAPPLE)
+# include <gioapple.h>
+#elif defined (HAVE_GIOOPENSSL)
 # include <gioopenssl.h>
 #endif
 
@@ -9,6 +11,12 @@ static FridaRuntime runtime;
 static GThread * main_thread;
 static GMainLoop * main_loop;
 static GMainContext * main_context;
+
+#ifndef HAVE_EMBEDDED_ASSETS
+extern void _frida_init_asset_paths (void);
+extern void _frida_deinit_asset_paths (void);
+#endif
+extern void _frida_destroy_shared_agent_container (void);
 
 static gpointer run_main_loop (gpointer data);
 static gboolean dummy_callback (gpointer data);
@@ -25,18 +33,27 @@ frida_init_with_runtime (FridaRuntime rt)
 {
   static gsize frida_initialized = FALSE;
 
-  runtime = rt;
-
+#ifdef HAVE_FRIDA_GLIB
   g_thread_set_garbage_handler (frida_on_pending_garbage, NULL);
   glib_init ();
+#endif
 
   if (g_once_init_enter (&frida_initialized))
   {
+    runtime = rt;
+
+#ifdef HAVE_FRIDA_GLIB
     gio_init ();
+#endif
     gum_init ();
+#ifndef HAVE_EMBEDDED_ASSETS
+    _frida_init_asset_paths ();
+#endif
     frida_error_quark (); /* Initialize early so GDBus will pick it up */
 
-#ifdef HAVE_GIOOPENSSL
+#if defined (HAVE_GIOAPPLE)
+    g_io_module_apple_register ();
+#elif defined (HAVE_GIOOPENSSL)
     g_io_module_openssl_register ();
 #endif
 
@@ -73,6 +90,8 @@ frida_unref (gpointer obj)
 void
 frida_shutdown (void)
 {
+  _frida_destroy_shared_agent_container ();
+
   if (runtime == FRIDA_RUNTIME_OTHER)
   {
     GSource * source;
@@ -93,6 +112,8 @@ frida_shutdown (void)
 void
 frida_deinit (void)
 {
+  _frida_destroy_shared_agent_container ();
+
   if (runtime == FRIDA_RUNTIME_OTHER)
   {
     g_assert (main_loop != NULL);
@@ -109,12 +130,20 @@ frida_deinit (void)
   frida_invalidate_dbus_context ();
 
   gum_shutdown ();
+#ifdef HAVE_FRIDA_GLIB
   gio_shutdown ();
   glib_shutdown ();
+#endif
+
+#ifndef HAVE_EMBEDDED_ASSETS
+  _frida_deinit_asset_paths ();
+#endif
 
   gum_deinit ();
+#ifdef HAVE_FRIDA_GLIB
   gio_deinit ();
   glib_deinit ();
+#endif
 }
 
 GMainContext *

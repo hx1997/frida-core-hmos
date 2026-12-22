@@ -4,10 +4,12 @@ endif
 subdir('base')
 subdir('netif')
 subdir('pipe')
-subdir('payload')
+if have_in_tree_payloads
+  subdir('payload')
+endif
 if have_local_backend
   subdir('agent')
 endif
-if build_gadget
+if have_in_tree_payloads and build_gadget
   subdir('gadget')
 endif

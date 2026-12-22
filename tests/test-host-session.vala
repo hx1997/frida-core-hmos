@@ -1,5 +1,7 @@
+using Efni;
+
 namespace Frida.HostSessionTest {
-	public static void add_tests () {
+	public void add_tests () {
 		GLib.Test.add_func ("/HostSession/Service/provider-available", () => {
 			var h = new Harness ((h) => Service.provider_available.begin (h as Harness));
 			h.run ();
@@ -38,20 +40,6 @@ namespace Frida.HostSessionTest {
 #endif
 
 #if HAVE_FRUITY_BACKEND
-		GLib.Test.add_func ("/HostSession/Fruity/Plist/can-construct-from-xml-document", () => {
-			Fruity.Plist.can_construct_from_xml_document ();
-		});
-
-		GLib.Test.add_func ("/HostSession/Fruity/Plist/to-xml-yields-complete-document", () => {
-			Fruity.Plist.to_xml_yields_complete_document ();
-		});
-
-#if DARWIN
-		GLib.Test.add_func ("/HostSession/Fruity/Plist/output-matches-apple-implementation", () => {
-			Fruity.Plist.output_matches_apple_implementation ();
-		});
-#endif
-
 		GLib.Test.add_func ("/HostSession/Fruity/backend", () => {
 			var h = new Harness ((h) => Fruity.backend.begin (h as Harness));
 			h.run ();
@@ -64,6 +52,11 @@ namespace Frida.HostSessionTest {
 
 		GLib.Test.add_func ("/HostSession/Fruity/Manual/lockdown", () => {
 			var h = new Harness ((h) => Fruity.Manual.lockdown.begin (h as Harness));
+			h.run ();
+		});
+
+		GLib.Test.add_func ("/HostSession/Fruity/Manual/speedtest", () => {
+			var h = new Harness ((h) => Fruity.Manual.speedtest.begin (h as Harness));
 			h.run ();
 		});
 
@@ -90,7 +83,30 @@ namespace Frida.HostSessionTest {
 		});
 #endif
 
+#if HAVE_BAREBONE_BACKEND
+		GLib.Test.add_func ("/HostSession/Barebone/Manual/vz-stub", () => {
+			var h = new Harness ((h) => Barebone.Manual.vz_stub.begin (h as Harness));
+			h.run ();
+		});
+		GLib.Test.add_func ("/HostSession/Barebone/Manual/inject", () => {
+			var h = new Harness ((h) => Barebone.Manual.inject.begin (h as Harness));
+			h.run ();
+		});
+#endif
+
 #if HAVE_LOCAL_BACKEND
+#if !QNX
+		GLib.Test.add_func ("/HostSession/process-argv-should-be-available", () => {
+			var h = new Harness ((h) => Local.process_argv_should_be_available.begin (h as Harness));
+			h.run ();
+		});
+#endif
+
+		GLib.Test.add_func ("/HostSession/system-session-should-outlive-device-manager", () => {
+			var h = new Harness ((h) => Local.system_session_should_outlive_device_manager.begin (h as Harness));
+			h.run ();
+		});
+
 #if LINUX
 		GLib.Test.add_func ("/HostSession/Linux/backend", () => {
 			var h = new Harness ((h) => Linux.backend.begin (h as Harness));
@@ -99,6 +115,16 @@ namespace Frida.HostSessionTest {
 
 		GLib.Test.add_func ("/HostSession/Linux/spawn", () => {
 			var h = new Harness ((h) => Linux.spawn.begin (h as Harness));
+			h.run ();
+		});
+
+		GLib.Test.add_func ("/HostSession/Linux/spawn-should-not-replace-sigchld-handler", () => {
+			var h = new Harness ((h) => Linux.spawn_should_not_replace_sigchld_handler.begin (h as Harness));
+			h.run ();
+		});
+
+		GLib.Test.add_func ("/HostSession/Linux/spawned-process-should-be-reaped-after-sigchld-reset", () => {
+			var h = new Harness ((h) => Linux.spawned_process_should_be_reaped_after_sigchld_reset.begin (h as Harness));
 			h.run ();
 		});
 
@@ -158,6 +184,18 @@ namespace Frida.HostSessionTest {
 			var h = new Harness ((h) => Darwin.spawn_native.begin (h as Harness));
 			h.run ();
 		});
+
+		GLib.Test.add_func ("/HostSession/Darwin/spawn-application", () => {
+			var h = new Harness ((h) => Darwin.spawn_application.begin (h as Harness));
+			h.run ();
+		});
+
+#if MACOS
+		GLib.Test.add_func ("/HostSession/Darwin/helper-should-not-inherit-parent-end-of-control-socket", () => {
+			var h = new Harness ((h) => Darwin.helper_should_not_inherit_parent_end_of_control_socket.begin (h as Harness));
+			h.run ();
+		});
+#endif
 
 		if (can_test_cross_arch_injection) {
 			GLib.Test.add_func ("/HostSession/Darwin/spawn-other", () => {
@@ -325,6 +363,11 @@ namespace Frida.HostSessionTest {
 			h.run ();
 		});
 
+		GLib.Test.add_func ("/HostSession/Windows/attach-to-exited-process", () => {
+			var h = new Harness ((h) => Windows.attach_to_exited_process.begin (h as Harness));
+			h.run ();
+		});
+
 		GLib.Test.add_func ("/HostSession/Windows/ChildGating/create-process", () => {
 			var h = new Harness ((h) => Windows.create_process.begin (h as Harness));
 			h.run ();
@@ -333,6 +376,11 @@ namespace Frida.HostSessionTest {
 
 		GLib.Test.add_func ("/HostSession/resource-leaks", () => {
 			var h = new Harness ((h) => resource_leaks.begin (h as Harness));
+			h.run ();
+		});
+
+		GLib.Test.add_func ("/HostSession/Local/connected-should-be-emitted-once", () => {
+			var h = new Harness ((h) => Local.connected_should_be_emitted_once.begin (h as Harness));
 			h.run ();
 		});
 
@@ -387,7 +435,7 @@ namespace Frida.HostSessionTest {
 
 	namespace Service {
 
-		private static async void provider_available (Harness h) {
+		private async void provider_available (Harness h) {
 			try {
 				h.assert_no_providers_available ();
 				var backend = new StubBackend ();
@@ -408,7 +456,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void provider_unavailable (Harness h) {
+		private async void provider_unavailable (Harness h) {
 			try {
 				var backend = new StubBackend ();
 				h.service.add_backend (backend);
@@ -465,7 +513,8 @@ namespace Frida.HostSessionTest {
 				get { return HostSessionProviderKind.LOCAL; }
 			}
 
-			public async HostSession create (HostSessionOptions? options, Cancellable? cancellable) throws Error, IOError {
+			public async HostSession create (HostSessionHub hub, HostSessionOptions? options, owned ConnectingFunc connecting,
+					Cancellable? cancellable) throws Error, IOError {
 				throw new Error.NOT_SUPPORTED ("Not implemented");
 			}
 
@@ -503,7 +552,7 @@ namespace Frida.HostSessionTest {
 #if HAVE_LOCAL_BACKEND
 		namespace Manual {
 
-			private static async void full_cycle (Harness h) {
+			private async void full_cycle (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode with target application running> ");
 					h.done ();
@@ -620,7 +669,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async Script? add_script (Gee.ArrayList<Script> container, Session session) {
+			private async Script? add_script (Gee.ArrayList<Script> container, Session session) {
 				Script script;
 
 				try {
@@ -645,7 +694,7 @@ namespace Frida.HostSessionTest {
 				return script;
 			}
 
-			private static async void load_script (int index, Gee.ArrayList<Script> container) {
+			private async void load_script (int index, Gee.ArrayList<Script> container) {
 				Script script;
 				if (!get_script (index, container, out script))
 					return;
@@ -657,7 +706,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void remove_script (int index, Gee.ArrayList<Script> container) {
+			private async void remove_script (int index, Gee.ArrayList<Script> container) {
 				Script script;
 				if (!get_script (index, container, out script))
 					return;
@@ -671,7 +720,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void enable_debugger (int index, Gee.ArrayList<Script> container) {
+			private async void enable_debugger (int index, Gee.ArrayList<Script> container) {
 				Script script;
 				if (!get_script (index, container, out script))
 					return;
@@ -683,7 +732,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void disable_debugger (int index, Gee.ArrayList<Script> container) {
+			private async void disable_debugger (int index, Gee.ArrayList<Script> container) {
 				Script script;
 				if (!get_script (index, container, out script))
 					return;
@@ -695,7 +744,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static bool get_script (int index, Gee.ArrayList<Script> container, out Script? script) {
+			private bool get_script (int index, Gee.ArrayList<Script> container, out Script? script) {
 				if (index < 0 || index >= container.size) {
 					printerr ("Invalid script index\n");
 					script = null;
@@ -706,13 +755,13 @@ namespace Frida.HostSessionTest {
 				return true;
 			}
 
-			private static string prompt (string message) {
+			private string prompt (string message) {
 				stdout.printf ("%s ", message);
 				stdout.flush ();
 				return stdin.read_line ();
 			}
 
-			private static async void spawn_gating (Harness h) {
+			private async void spawn_gating (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode on an iOS or Android system> ");
 					h.done ();
@@ -756,7 +805,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void perform_resume (Device device, uint pid) {
+			private async void perform_resume (Device device, uint pid) {
 				try {
 					yield device.resume (pid);
 				} catch (GLib.Error e) {
@@ -765,18 +814,18 @@ namespace Frida.HostSessionTest {
 			}
 
 #if WINDOWS
-			private static void install_signal_handlers (MainLoop loop) {
+			private void install_signal_handlers (MainLoop loop) {
 			}
 #else
 			private static MainLoop current_main_loop = null;
 
-			private static void install_signal_handlers (MainLoop loop) {
+			private void install_signal_handlers (MainLoop loop) {
 				current_main_loop = loop;
 				Posix.signal (Posix.Signal.INT, on_stop_signal);
 				Posix.signal (Posix.Signal.TERM, on_stop_signal);
 			}
 
-			private static void on_stop_signal (int sig) {
+			private void on_stop_signal (int sig) {
 				stdout.flush ();
 				Idle.add (() => {
 					current_main_loop.quit ();
@@ -785,7 +834,7 @@ namespace Frida.HostSessionTest {
 			}
 #endif
 
-			private static async void error_feedback (Harness h) {
+			private async void error_feedback (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode> ");
 					h.done ();
@@ -873,7 +922,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void performance (Harness h) {
+			private async void performance (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode with target application running> ");
 					h.done ();
@@ -916,7 +965,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void torture (Harness h) {
+			private async void torture (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode with target application running> ");
 					h.done ();
@@ -965,7 +1014,7 @@ namespace Frida.HostSessionTest {
 	}
 
 #if HAVE_LOCAL_BACKEND
-	private static async void resource_leaks (Harness h) {
+	private async void resource_leaks (Harness h) {
 		try {
 			var device_manager = new DeviceManager ();
 			var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -1010,7 +1059,7 @@ namespace Frida.HostSessionTest {
 		}
 	}
 
-	private static async void detach_and_wait_for_cleanup (Session session) throws Error, IOError {
+	private async void detach_and_wait_for_cleanup (Session session) throws Error, IOError {
 		yield session.detach ();
 
 		/* The Darwin injector does cleanup 50ms after detecting that the remote thread is dead */
@@ -1020,7 +1069,108 @@ namespace Frida.HostSessionTest {
 
 	namespace Local {
 
-		private static async void latency_should_be_nominal (Harness h) {
+#if !QNX
+		private async void process_argv_should_be_available (Harness h) {
+			try {
+				var device_manager = new DeviceManager ();
+				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
+
+				var target_path = Frida.Test.Labrats.path_to_executable ("sleeper");
+				var marker = "--frida-argv-probe";
+				var target = Frida.Test.Process.start (target_path, new string[] { marker });
+
+				var options = new ProcessQueryOptions ();
+				options.scope = METADATA;
+				options.select_pid (target.id);
+
+				Process? match = null;
+				var timer = new Timer ();
+				while (match == null && timer.elapsed () < 5.0) {
+					var processes = yield device.enumerate_processes (options);
+					if (processes.size () > 0) {
+						match = processes.get (0);
+					} else {
+						Timeout.add (50, process_argv_should_be_available.callback);
+						yield;
+					}
+				}
+				assert_true (match != null);
+
+				var argv = match.parameters["argv"];
+				assert_true (argv != null);
+				assert_true (argv.n_children () == 2);
+				assert_true (argv.get_child_value (1).get_string () == marker);
+
+				target.kill ();
+
+				yield device_manager.close ();
+			} catch (GLib.Error e) {
+				printerr ("Oops: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			h.done ();
+		}
+#endif
+
+		private async void system_session_should_outlive_device_manager (Harness h) {
+			try {
+				var first_manager = new DeviceManager ();
+				var first_session = yield attach_to_system_session (first_manager);
+				yield load_script_in (first_session);
+
+				var second_manager = new DeviceManager ();
+				var second_session = yield attach_to_system_session (second_manager);
+				yield load_script_in (second_session);
+
+				yield first_manager.close ();
+
+				yield load_script_in (second_session);
+				yield second_manager.close ();
+
+				var third_manager = new DeviceManager ();
+				yield load_script_in (yield attach_to_system_session (third_manager));
+				yield third_manager.close ();
+			} catch (GLib.Error e) {
+				printerr ("Oops: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			h.done ();
+		}
+
+		private async Session attach_to_system_session (DeviceManager manager) throws GLib.Error {
+			var device = yield manager.get_device_by_type (DeviceType.LOCAL);
+			return yield device.attach (0);
+		}
+
+		private async void load_script_in (Session session) throws GLib.Error {
+			var script = yield session.create_script ("1;");
+			yield script.load ();
+		}
+
+		private async void connected_should_be_emitted_once (Harness h) {
+			try {
+				var device_manager = new DeviceManager ();
+				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
+
+				uint connected_count = 0;
+				device.connected.connect (() => connected_count++);
+
+				yield device.enumerate_processes ();
+				yield device.enumerate_processes ();
+				assert_true (connected_count == 1);
+
+				yield device_manager.close ();
+			} catch (GLib.Error e) {
+				printerr ("Oops: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			h.done ();
+		}
+
+		private async void latency_should_be_nominal (Harness h) {
 			h.disable_timeout ();
 
 			try {
@@ -1041,7 +1191,7 @@ namespace Frida.HostSessionTest {
 	}
 #endif // HAVE_LOCAL_BACKEND
 
-	private static async void start_stop_fast (Harness h) {
+	private async void start_stop_fast (Harness h) {
 		var device_manager = new DeviceManager ();
 		device_manager.enumerate_devices.begin ();
 
@@ -1066,13 +1216,13 @@ namespace Frida.HostSessionTest {
 		}
 
 #if HAVE_SOCKET_BACKEND && !ANDROID
-		private static async void flawless (Harness h, Strategy strategy) {
+		private async void flawless (Harness h, Strategy strategy) {
 			uint seen_disruptions;
 			yield run_reliability_scenario (h, strategy, (message, direction) => FORWARD, out seen_disruptions);
 			assert (seen_disruptions == 0);
 		}
 
-		private static async void rx_without_ack (Harness h, Strategy strategy) {
+		private async void rx_without_ack (Harness h, Strategy strategy) {
 			bool disrupted = false;
 			uint seen_disruptions;
 			yield run_reliability_scenario (h, strategy, (message, direction) => {
@@ -1086,7 +1236,7 @@ namespace Frida.HostSessionTest {
 			assert (seen_disruptions == 1);
 		}
 
-		private static async void tx_not_sent (Harness h, Strategy strategy) {
+		private async void tx_not_sent (Harness h, Strategy strategy) {
 			bool disrupted = false;
 			uint seen_disruptions;
 			yield run_reliability_scenario (h, strategy, (message, direction) => {
@@ -1100,7 +1250,7 @@ namespace Frida.HostSessionTest {
 			assert (seen_disruptions == 1);
 		}
 
-		private static async void tx_without_ack (Harness h, Strategy strategy) {
+		private async void tx_without_ack (Harness h, Strategy strategy) {
 			bool disrupted = false;
 			uint seen_disruptions;
 			yield run_reliability_scenario (h, strategy, (message, direction) => {
@@ -1114,7 +1264,7 @@ namespace Frida.HostSessionTest {
 			assert (seen_disruptions == 1);
 		}
 
-		private static async void run_reliability_scenario (Harness h, Strategy strategy, owned ChaosProxy.Inducer on_message,
+		private async void run_reliability_scenario (Harness h, Strategy strategy, owned ChaosProxy.Inducer on_message,
 				out uint seen_disruptions) {
 			try {
 				uint seen_detaches = 0;
@@ -1212,14 +1362,12 @@ namespace Frida.HostSessionTest {
 					}
 					""");
 				var message_handler = script.message.connect ((json, data) => {
-					var parser = new Json.Parser ();
+					Json.Reader reader;
 					try {
-						parser.load_from_data (json);
+						reader = make_json_reader (json);
 					} catch (GLib.Error e) {
 						assert_not_reached ();
 					}
-
-					var reader = new Json.Reader (parser.get_root ());
 
 					assert (reader.read_member ("type") && reader.get_string_value () == "send");
 					reader.end_member ();
@@ -1416,7 +1564,7 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		private static async void latency_should_be_nominal (Harness h, Strategy strategy) {
+		private async void latency_should_be_nominal (Harness h, Strategy strategy) {
 			h.disable_timeout ();
 
 			try {
@@ -1471,14 +1619,12 @@ namespace Frida.HostSessionTest {
 				}
 				""");
 			var message_handler = script.message.connect ((json, data) => {
-				var parser = new Json.Parser ();
+				Json.Reader reader;
 				try {
-					parser.load_from_data (json);
+					reader = make_json_reader (json);
 				} catch (GLib.Error e) {
 					assert_not_reached ();
 				}
-
-				var reader = new Json.Reader (parser.get_root ());
 
 				assert (reader.read_member ("type") && reader.get_string_value () == "send");
 				reader.end_member ();
@@ -1521,7 +1667,7 @@ namespace Frida.HostSessionTest {
 #if LINUX
 	namespace Linux {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			var backend = new LinuxHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -1531,7 +1677,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				var applications = yield session.enumerate_applications (make_parameters_dict (), cancellable);
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
@@ -1554,7 +1700,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void spawn (Harness h) {
+		private async void spawn (Harness h) {
 			if (!GLib.Test.slow () && (
 						Frida.Test.os () == Frida.Test.OS.ANDROID ||
 						Frida.Test.os_arch_suffix () == "-linux-armbe8" ||
@@ -1572,7 +1718,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				uint pid = 0;
 				bool waiting = false;
@@ -1652,25 +1798,134 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void fork (Harness h) {
+		private async void spawn_should_not_replace_sigchld_handler (Harness h) {
+			if (!can_run_sigchld_scenario ()) {
+				h.done ();
+				return;
+			}
+
+			var backend = new LinuxHostSessionBackend ();
+
+			var prov = yield h.setup_local_backend (backend);
+
+			install_sigchld_handler ();
+
+			try {
+				Cancellable? cancellable = null;
+
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
+
+				var pid = yield host_session.spawn (Frida.Test.Labrats.path_to_executable ("sleeper"), HostSpawnOptions (),
+					cancellable);
+				yield host_session.resume (pid, cancellable);
+				assert_true (sigchld_handler_is_installed ());
+
+				yield host_session.kill (pid, cancellable);
+				var reaped = yield wait_until_reaped (pid);
+				assert_true (reaped);
+				assert_true (sigchld_handler_is_installed ());
+			} catch (GLib.Error e) {
+				printerr ("Unexpected error: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			restore_sigchld_handler ();
+
+			yield h.teardown_backend (backend);
+
+			h.done ();
+		}
+
+		private async void spawned_process_should_be_reaped_after_sigchld_reset (Harness h) {
+			if (!can_run_sigchld_scenario ()) {
+				h.done ();
+				return;
+			}
+
+			var backend = new LinuxHostSessionBackend ();
+
+			var prov = yield h.setup_local_backend (backend);
+
+			try {
+				Cancellable? cancellable = null;
+
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
+
+				var pid = yield host_session.spawn (Frida.Test.Labrats.path_to_executable ("sleeper"), HostSpawnOptions (),
+					cancellable);
+				yield host_session.resume (pid, cancellable);
+
+				/* As libuv does once its last child has exited. */
+				reset_sigchld_handler ();
+
+				yield host_session.kill (pid, cancellable);
+				var reaped = yield wait_until_reaped (pid);
+				assert_true (reaped);
+			} catch (GLib.Error e) {
+				printerr ("Unexpected error: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			restore_sigchld_handler ();
+
+			yield h.teardown_backend (backend);
+
+			h.done ();
+		}
+
+		private async void fork (Harness h) {
 			yield Unix.run_fork_scenario (h, Frida.Test.Labrats.path_to_executable ("forker"));
 		}
 
-		private static async void fork_plus_exec (Harness h, string method) {
+		private async void fork_plus_exec (Harness h, string method) {
 			yield Unix.run_fork_plus_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), method);
 		}
 
-		private static async void bad_exec (Harness h) {
+		private async void bad_exec (Harness h) {
 			yield Unix.run_bad_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "execv");
 		}
 
-		private static async void bad_then_good_exec (Harness h) {
+		private async void bad_then_good_exec (Harness h) {
 			yield Unix.run_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "spawn-bad-then-good-path", "execv");
 		}
 
+		private bool can_run_sigchld_scenario () {
+			if (!GLib.Test.slow () && (
+						Frida.Test.os () == Frida.Test.OS.ANDROID ||
+						Frida.Test.os_arch_suffix () == "-linux-armbe8" ||
+						Frida.Test.os_arch_suffix () == "-linux-arm64be"
+					)) {
+				stdout.printf ("<skipping, run in slow mode> ");
+				return false;
+			}
+
+			if (!PidFileDescriptor.is_supported ()) {
+				stdout.printf ("<skipping, kernel lacks pidfd support> ");
+				return false;
+			}
+
+			return true;
+		}
+
+		private async bool wait_until_reaped (uint pid) {
+			var timer = new Timer ();
+			while (FileUtils.test ("/proc/%u".printf (pid), EXISTS)) {
+				if (timer.elapsed () >= 5.0)
+					return false;
+				Timeout.add (50, wait_until_reaped.callback);
+				yield;
+			}
+			return true;
+		}
+
+		private extern void install_sigchld_handler ();
+		private extern bool sigchld_handler_is_installed ();
+		private extern void reset_sigchld_handler ();
+		private extern void restore_sigchld_handler ();
+
 		namespace Manual {
 
-			private static async void spawn_android_app (Harness h) {
+			private async void spawn_android_app (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode on Android device> ");
 					h.done ();
@@ -1747,7 +2002,7 @@ namespace Frida.HostSessionTest {
 #if DARWIN
 	namespace Darwin {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			var backend = new DarwinHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -1758,9 +2013,9 @@ namespace Frida.HostSessionTest {
 				Variant? icon = prov.icon;
 				assert_nonnull (icon);
 				var dict = new VariantDict (icon);
-				int64 width, height;
-				assert_true (dict.lookup ("width", "x", out width));
-				assert_true (dict.lookup ("height", "x", out height));
+				uint16 width, height;
+				assert_true (dict.lookup ("width", "q", out width));
+				assert_true (dict.lookup ("height", "q", out height));
 				assert_true (width == 16);
 				assert_true (height == 16);
 				VariantIter image;
@@ -1771,7 +2026,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				var applications = yield session.enumerate_applications (make_parameters_dict (), cancellable);
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
@@ -1793,15 +2048,67 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void spawn_native (Harness h) {
+		private async void spawn_native (Harness h) {
 			yield run_spawn_scenario (h, target_name_of_native ("sleeper"));
 		}
 
-		private static async void spawn_other (Harness h) {
+		private async void spawn_application (Harness h) {
+			if (Frida.Test.os () != Frida.Test.OS.MACOS) {
+				stdout.printf ("<skipping, only on macOS> ");
+				h.done ();
+				return;
+			}
+
+			try {
+				var device_manager = new DeviceManager ();
+
+				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
+
+				var pid = yield device.spawn ("com.apple.TextEdit");
+				assert_true (pid != 0);
+
+				yield device.kill (pid);
+
+				yield device_manager.close ();
+			} catch (GLib.Error e) {
+				printerr ("\nFAIL: %s\n\n", e.message);
+				assert_not_reached ();
+			}
+
+			h.done ();
+		}
+
+#if MACOS
+		private async void helper_should_not_inherit_parent_end_of_control_socket (Harness h) {
+			try {
+				var device_manager = new DeviceManager ();
+
+				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
+
+				var pid = yield device.spawn (Frida.Test.Labrats.path_to_file (target_name_of_native ("sleeper")));
+				var helper_pid = parent_pid_of (pid);
+				assert_false (holds_both_ends_of_a_socketpair (helper_pid));
+
+				yield device.kill (pid);
+
+				yield device_manager.close ();
+			} catch (GLib.Error e) {
+				printerr ("\nFAIL: %s\n\n", e.message);
+				assert_not_reached ();
+			}
+
+			h.done ();
+		}
+
+		private extern uint parent_pid_of (uint pid);
+		private extern bool holds_both_ends_of_a_socketpair (uint pid);
+#endif
+
+		private async void spawn_other (Harness h) {
 			yield run_spawn_scenario (h, target_name_of_other ("sleeper"));
 		}
 
-		private static async void run_spawn_scenario (Harness h, string target_name) {
+		private async void run_spawn_scenario (Harness h, string target_name) {
 			var backend = new DarwinHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -1809,7 +2116,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				uint pid = 0;
 				bool waiting = false;
@@ -1898,15 +2205,15 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void spawn_without_attach_native (Harness h) {
+		private async void spawn_without_attach_native (Harness h) {
 			yield run_spawn_scenario_with_stdio (h, target_name_of_native ("stdio-writer"));
 		}
 
-		private static async void spawn_without_attach_other (Harness h) {
+		private async void spawn_without_attach_other (Harness h) {
 			yield run_spawn_scenario_with_stdio (h, target_name_of_other ("stdio-writer"));
 		}
 
-		private static async void run_spawn_scenario_with_stdio (Harness h, string target_name) {
+		private async void run_spawn_scenario_with_stdio (Harness h, string target_name) {
 			var backend = new DarwinHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -1914,7 +2221,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				uint pid = 0;
 				bool waiting = false;
@@ -1976,7 +2283,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void own_memory_ranges_should_be_cloaked (Harness h) {
+		private async void own_memory_ranges_should_be_cloaked (Harness h) {
 			if (Frida.Test.os () != Frida.Test.OS.MACOS || Frida.Test.cpu () != Frida.Test.CPU.X86_64) {
 				stdout.printf ("<skipping, test only available on macOS/x86_64 for now> ");
 				h.done ();
@@ -2113,7 +2420,7 @@ namespace Frida.HostSessionTest {
 		}
 
 		namespace ExitMonitor {
-			private static async void abort_from_js_thread_should_not_deadlock (Harness h) {
+			private async void abort_from_js_thread_should_not_deadlock (Harness h) {
 				try {
 					var device_manager = new DeviceManager ();
 					var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -2171,7 +2478,7 @@ namespace Frida.HostSessionTest {
 		}
 
 		namespace UnwindSitter {
-			private static async void exceptions_on_swizzled_objc_methods_should_be_caught (Harness h) {
+			private async void exceptions_on_swizzled_objc_methods_should_be_caught (Harness h) {
 				try {
 					var device_manager = new DeviceManager ();
 					var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -2185,11 +2492,26 @@ namespace Frida.HostSessionTest {
 
 					var session = yield device.attach (process.id);
 					var script = yield session.create_script ("""
-						const meth = ObjC.classes.NSBundle['- initWithURL:'];
-						const origImpl = meth.implementation;
-						meth.implementation = ObjC.implement(meth, function (handle, selector, url) {
-						  return origImpl(handle, selector, NULL);
-						});
+						const objc = {};
+						for (const [name, ret, ...args] of [
+						  ['objc_getClass', 'pointer', 'pointer'],
+						  ['sel_registerName', 'pointer', 'pointer'],
+						  ['class_getInstanceMethod', 'pointer', 'pointer', 'pointer'],
+						  ['method_getImplementation', 'pointer', 'pointer'],
+						  ['method_setImplementation', 'pointer', 'pointer', 'pointer'],
+						])
+						  objc[name] = new NativeFunction(Module.getGlobalExportByName(name), ret, args);
+
+						const cls = objc.objc_getClass(Memory.allocUtf8String('NSBundle'));
+						const sel = objc.sel_registerName(Memory.allocUtf8String('initWithURL:'));
+						const meth = objc.class_getInstanceMethod(cls, sel);
+						const origImpl = new NativeFunction(objc.method_getImplementation(meth),
+						    'pointer', ['pointer', 'pointer', 'pointer']);
+						globalThis._replacement = new NativeCallback(
+						    (handle, selector, url) => origImpl(handle, selector, NULL),
+						    'pointer', ['pointer', 'pointer', 'pointer']);
+						objc.method_setImplementation(meth, globalThis._replacement);
+
 						Interceptor.attach(Module.getGlobalExportByName('abort'), function () {
 						  send('abort');
 						  Thread.sleep(1);
@@ -2232,7 +2554,7 @@ namespace Frida.HostSessionTest {
 				}
 			}
 
-			private static async void exceptions_on_intercepted_objc_methods_should_be_caught (Harness h) {
+			private async void exceptions_on_intercepted_objc_methods_should_be_caught (Harness h) {
 				try {
 					var device_manager = new DeviceManager ();
 					var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -2246,15 +2568,27 @@ namespace Frida.HostSessionTest {
 
 					var session = yield device.attach (process.id);
 					var script = yield session.create_script ("""
-						const { NSBundle } = ObjC.classes;
-						const meth = NSBundle['+ bundleWithURL:'];
-						const methInner = NSBundle['- initWithURL:'];
-						Interceptor.attach(meth.implementation, {
+						const objc = {};
+						for (const [name, ret, ...args] of [
+						  ['objc_getClass', 'pointer', 'pointer'],
+						  ['sel_registerName', 'pointer', 'pointer'],
+						  ['class_getClassMethod', 'pointer', 'pointer', 'pointer'],
+						  ['class_getInstanceMethod', 'pointer', 'pointer', 'pointer'],
+						  ['method_getImplementation', 'pointer', 'pointer'],
+						])
+						  objc[name] = new NativeFunction(Module.getGlobalExportByName(name), ret, args);
+
+						const cls = objc.objc_getClass(Memory.allocUtf8String('NSBundle'));
+						const outer = objc.class_getClassMethod(cls,
+						    objc.sel_registerName(Memory.allocUtf8String('bundleWithURL:')));
+						const inner = objc.class_getInstanceMethod(cls,
+						    objc.sel_registerName(Memory.allocUtf8String('initWithURL:')));
+						Interceptor.attach(objc.method_getImplementation(outer), {
 						  onEnter(args) {
 						    args[2] = NULL;
 						  }
 						});
-						Interceptor.attach(methInner.implementation, {
+						Interceptor.attach(objc.method_getImplementation(inner), {
 						  onEnter(args) {
 						    args[2] = NULL;
 						  }
@@ -2302,35 +2636,35 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		private static async void fork_native (Harness h) {
+		private async void fork_native (Harness h) {
 			yield Unix.run_fork_scenario (h, Frida.Test.Labrats.path_to_file (target_name_of_native ("forker")));
 		}
 
-		private static async void fork_other (Harness h) {
+		private async void fork_other (Harness h) {
 			yield Unix.run_fork_scenario (h, Frida.Test.Labrats.path_to_file (target_name_of_other ("forker")));
 		}
 
-		private static async void fork_plus_exec (Harness h, string method) {
+		private async void fork_plus_exec (Harness h, string method) {
 			yield Unix.run_fork_plus_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), method);
 		}
 
-		private static async void bad_exec (Harness h) {
+		private async void bad_exec (Harness h) {
 			yield Unix.run_bad_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "execv");
 		}
 
-		private static async void bad_then_good_exec (Harness h) {
+		private async void bad_then_good_exec (Harness h) {
 			yield Unix.run_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "spawn-bad-then-good-path", "execv");
 		}
 
-		private static async void posix_spawn (Harness h) {
+		private async void posix_spawn (Harness h) {
 			yield Unix.run_posix_spawn_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"));
 		}
 
-		private static async void posix_spawn_plus_setexec (Harness h) {
+		private async void posix_spawn_plus_setexec (Harness h) {
 			yield Unix.run_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "spawn", "posix_spawn+setexec");
 		}
 
-		private static string target_name_of_native (string name) {
+		private string target_name_of_native (string name) {
 			string suffix;
 			switch (Frida.Test.os ())
 			{
@@ -2351,7 +2685,7 @@ namespace Frida.HostSessionTest {
 			return name + "-" + suffix;
 		}
 
-		private static string target_name_of_other (string name) {
+		private string target_name_of_other (string name) {
 			string suffix;
 			if (Frida.Test.os () == Frida.Test.OS.MACOS) {
 				if (Frida.Test.cpu () == ARM_64)
@@ -2367,7 +2701,7 @@ namespace Frida.HostSessionTest {
 
 		namespace Manual {
 
-			private static async void cross_arch (Harness h) {
+			private async void cross_arch (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode with target application running> ");
 					h.done ();
@@ -2393,7 +2727,7 @@ namespace Frida.HostSessionTest {
 				try {
 					Cancellable? cancellable = null;
 
-					var host_session = yield prov.create (null, cancellable);
+					var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 					var id = yield host_session.attach (pid, make_parameters_dict (), cancellable);
 					var session = yield prov.link_agent_session (host_session, id, h, cancellable);
@@ -2429,7 +2763,7 @@ namespace Frida.HostSessionTest {
 				h.done ();
 			}
 
-			private static async void spawn_ios_app (Harness h) {
+			private async void spawn_ios_app (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode on iOS device> ");
 					h.done ();
@@ -2534,7 +2868,7 @@ namespace Frida.HostSessionTest {
 #if FREEBSD
 	namespace FreeBSD {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			var backend = new FreebsdHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -2544,7 +2878,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
 				assert_true (processes.length > 0);
@@ -2563,7 +2897,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void spawn (Harness h) {
+		private async void spawn (Harness h) {
 			var backend = new FreebsdHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -2571,7 +2905,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				uint pid = 0;
 				bool waiting = false;
@@ -2651,19 +2985,19 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void fork (Harness h) {
+		private async void fork (Harness h) {
 			yield Unix.run_fork_scenario (h, Frida.Test.Labrats.path_to_executable ("forker"));
 		}
 
-		private static async void fork_plus_exec (Harness h, string method) {
+		private async void fork_plus_exec (Harness h, string method) {
 			yield Unix.run_fork_plus_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), method);
 		}
 
-		private static async void bad_exec (Harness h) {
+		private async void bad_exec (Harness h) {
 			yield Unix.run_bad_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "execv");
 		}
 
-		private static async void bad_then_good_exec (Harness h) {
+		private async void bad_then_good_exec (Harness h) {
 			yield Unix.run_exec_scenario (h, Frida.Test.Labrats.path_to_executable ("spawner"), "spawn-bad-then-good-path", "execv");
 		}
 
@@ -2673,7 +3007,7 @@ namespace Frida.HostSessionTest {
 #if !WINDOWS
 	namespace Unix {
 
-		public static async void run_fork_scenario (Harness h, string target_path) {
+		public async void run_fork_scenario (Harness h, string target_path) {
 			try {
 				var device_manager = new DeviceManager ();
 				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -2813,7 +3147,7 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		public static async void run_fork_plus_exec_scenario (Harness h, string target_path, string method) {
+		public async void run_fork_plus_exec_scenario (Harness h, string target_path, string method) {
 			try {
 				var device_manager = new DeviceManager ();
 				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -2967,7 +3301,7 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		public static async void run_exec_scenario (Harness h, string target_path, string operation, string method) {
+		public async void run_exec_scenario (Harness h, string target_path, string operation, string method) {
 			try {
 				var device_manager = new DeviceManager ();
 				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -3089,7 +3423,7 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		public static async void run_bad_exec_scenario (Harness h, string target_path, string method) {
+		public async void run_bad_exec_scenario (Harness h, string target_path, string method) {
 			try {
 				var device_manager = new DeviceManager ();
 				var device = yield device_manager.get_device_by_type (DeviceType.LOCAL);
@@ -3148,7 +3482,7 @@ namespace Frida.HostSessionTest {
 			}
 		}
 
-		public static async void run_posix_spawn_scenario (Harness h, string target_path) {
+		public async void run_posix_spawn_scenario (Harness h, string target_path) {
 			var method = "posix_spawn";
 
 			try {
@@ -3280,7 +3614,7 @@ namespace Frida.HostSessionTest {
 #if WINDOWS
 	namespace Windows {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			var backend = new WindowsHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -3290,9 +3624,9 @@ namespace Frida.HostSessionTest {
 			Variant? icon = prov.icon;
 			assert_nonnull (icon);
 			var dict = new VariantDict (icon);
-			int64 width, height;
-			assert_true (dict.lookup ("width", "x", out width));
-			assert_true (dict.lookup ("height", "x", out height));
+			uint16 width, height;
+			assert_true (dict.lookup ("width", "q", out width));
+			assert_true (dict.lookup ("height", "q", out height));
 			assert_true (width == 16);
 			assert_true (height == 16);
 			VariantIter image;
@@ -3302,7 +3636,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
 				assert_true (processes.length > 0);
@@ -3320,7 +3654,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void spawn (Harness h) {
+		private async void spawn (Harness h) {
 			var backend = new WindowsHostSessionBackend ();
 
 			var prov = yield h.setup_local_backend (backend);
@@ -3328,7 +3662,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 
 				uint pid = 0;
 				bool waiting = false;
@@ -3408,7 +3742,52 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void create_process (Harness h) {
+		private async void attach_to_exited_process (Harness h) {
+			var backend = new WindowsHostSessionBackend ();
+
+			var prov = yield h.setup_local_backend (backend);
+
+			try {
+				Cancellable? cancellable = null;
+
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
+
+				/* Our handle keeps the process object around once it has exited, so its PID can still be opened. */
+				var process = Frida.Test.Process.start (Frida.Test.Labrats.path_to_executable ("sleeper"));
+				var pid = process.id;
+				yield host_session.kill (pid, cancellable);
+
+				bool exited = false;
+				while (!exited) {
+					yield h.process_events ();
+
+					exited = true;
+					var processes = yield host_session.enumerate_processes (make_parameters_dict (), cancellable);
+					foreach (var p in processes) {
+						if (p.pid == pid) {
+							exited = false;
+							break;
+						}
+					}
+				}
+
+				try {
+					yield host_session.attach (pid, make_parameters_dict (), cancellable);
+					assert_not_reached ();
+				} catch (GLib.Error e) {
+					assert_true (e is Error.PROCESS_NOT_FOUND);
+				}
+			} catch (GLib.Error e) {
+				printerr ("Unexpected error: %s\n", e.message);
+				assert_not_reached ();
+			}
+
+			yield h.teardown_backend (backend);
+
+			h.done ();
+		}
+
+		private async void create_process (Harness h) {
 			if (sizeof (void *) == 8 && !GLib.Test.slow ()) {
 				stdout.printf ("<skipping due to pending 64-bit issue, run in slow mode> ");
 				h.done ();
@@ -3548,7 +3927,7 @@ namespace Frida.HostSessionTest {
 #if HAVE_FRUITY_BACKEND
 	namespace Fruity {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			if (!GLib.Test.slow ()) {
 				stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
 				h.done ();
@@ -3566,9 +3945,9 @@ namespace Frida.HostSessionTest {
 			Variant? icon = prov.icon;
 			if (icon != null) {
 				var dict = new VariantDict (icon);
-				int64 width, height;
-				assert_true (dict.lookup ("width", "x", out width));
-				assert_true (dict.lookup ("height", "x", out height));
+				uint16 width, height;
+				assert_true (dict.lookup ("width", "q", out width));
+				assert_true (dict.lookup ("height", "q", out height));
 				assert_true (width == 16);
 				assert_true (height == 16);
 				VariantIter image;
@@ -3579,7 +3958,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
 				assert_true (processes.length > 0);
 
@@ -3597,7 +3976,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void large_messages (Harness h) {
+		private async void large_messages (Harness h) {
 			if (!GLib.Test.slow ()) {
 				stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
 				h.done ();
@@ -3612,7 +3991,7 @@ namespace Frida.HostSessionTest {
 				Cancellable? cancellable = null;
 
 				stdout.printf ("connecting to frida-server\n");
-				var host_session = yield prov.create (null, cancellable);
+				var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 				stdout.printf ("enumerating processes\n");
 				var processes = yield host_session.enumerate_processes (make_parameters_dict (), cancellable);
 				assert_true (processes.length > 0);
@@ -3677,7 +4056,7 @@ namespace Frida.HostSessionTest {
 			private const string DEVICE_ID = "<device-id>";
 			private const string APP_ID = "<app-id>";
 
-			private static async void lockdown (Harness h) {
+			private async void lockdown (Harness h) {
 				if (!GLib.Test.slow ()) {
 					stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
 					h.done ();
@@ -3692,7 +4071,7 @@ namespace Frida.HostSessionTest {
 				var device_manager = new DeviceManager ();
 
 				try {
-					var device = yield device_manager.get_device_by_id (DEVICE_ID);
+					var device = yield device_manager.get_device_by_id (DEVICE_ID, 5000);
 
 					device.output.connect ((pid, fd, data) => {
 						var chars = data.get_data ();
@@ -3762,6 +4141,11 @@ namespace Frida.HostSessionTest {
 					timer.reset ();
 					var script = yield session.create_script ("""
 						send(Module.getGlobalExportByName('open'));
+						try {
+							ptr(0x69).writeU32(1337);
+						} catch (e) {
+							send('I cannot believe Exceptor works!');
+						}
 						""");
 					printerr (" => took %u ms\n", (uint) (timer.elapsed () * 1000.0));
 
@@ -3808,9 +4192,78 @@ namespace Frida.HostSessionTest {
 				h.done ();
 			}
 
+			private async void speedtest (Harness h) {
+				/*
+				 * Configured like this:
+				 *
+				 * ./configure \
+				 *   --disable-local-backend \
+				 *   --disable-droidy-backend \
+				 *   --disable-socket-backend \
+				 *   --disable-barebone-backend \
+				 *   --disable-compiler-backend \
+				 *   --with-compat=disabled \
+				 *   --disable-gadget \
+				 *   --disable-server \
+				 *   --disable-portal \
+				 *   --disable-inject
+				 */
+				if (!GLib.Test.slow ()) {
+					stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
+					h.done ();
+					return;
+				}
+
+				h.disable_timeout ();
+
+				var device_manager = new DeviceManager ();
+
+				try {
+					var device = yield device_manager.get_device_by_id (DEVICE_ID, 5000);
+
+					{
+						var stream = yield device.open_channel ("tcp:5050");
+
+						var jumbo_message = new uint8[64 * 1024 * 1024];
+						yield stream.get_output_stream ().write_all_async (jumbo_message, Priority.DEFAULT, null,
+							null);
+
+						yield stream.close_async ();
+					}
+
+					{
+						var stream = yield device.open_channel ("tcp:5051");
+
+						var buf = new uint8[4 * 1024 * 1024];
+						while (true) {
+							var n = yield stream.get_input_stream ().read_async (buf);
+							if (n == 0)
+								break;
+						}
+
+						yield stream.close_async ();
+					}
+
+					var source = new TimeoutSource (500);
+					source.set_callback (speedtest.callback);
+					source.attach (MainContext.get_thread_default ());
+					yield;
+				} catch (GLib.Error e) {
+					printerr ("\nFAIL: %s\n\n", e.message);
+				}
+
+				try {
+					yield device_manager.close ();
+				} catch (IOError e) {
+					assert_not_reached ();
+				}
+
+				h.done ();
+			}
+
 			namespace Xpc {
 
-				private static async void list (Harness h) {
+				private async void list (Harness h) {
 					if (!GLib.Test.slow ()) {
 						stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
 						h.done ();
@@ -3821,7 +4274,7 @@ namespace Frida.HostSessionTest {
 
 					try {
 						var timer = new Timer ();
-						var device = yield device_manager.get_device_by_id (DEVICE_ID);
+						var device = yield device_manager.get_device_by_id (DEVICE_ID, 5000);
 						printerr ("[*] Got device in %u ms\n", (uint) (timer.elapsed () * 1000.0));
 
 						timer.reset ();
@@ -3844,7 +4297,7 @@ namespace Frida.HostSessionTest {
 					h.done ();
 				}
 
-				private static async void launch (Harness h) {
+				private async void launch (Harness h) {
 					if (!GLib.Test.slow ()) {
 						stdout.printf ("<skipping, run in slow mode with iOS device connected> ");
 						h.done ();
@@ -3855,7 +4308,7 @@ namespace Frida.HostSessionTest {
 
 					try {
 						var timer = new Timer ();
-						var device = yield device_manager.get_device_by_id (DEVICE_ID);
+						var device = yield device_manager.get_device_by_id (DEVICE_ID, 5000);
 						printerr ("[*] Got device in %u ms\n", (uint) (timer.elapsed () * 1000.0));
 
 						timer.reset ();
@@ -3942,198 +4395,13 @@ namespace Frida.HostSessionTest {
 
 		}
 
-		namespace Plist {
-
-			private static void can_construct_from_xml_document () {
-				var xml = """
-					<?xml version="1.0" encoding="UTF-8"?>
-					<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-					<plist version="1.0">
-					<dict>
-						<key>DeviceID</key>
-						<integer>2</integer>
-						<key>MessageType</key>
-						<string>Attached</string>
-						<key>Properties</key>
-						<dict>
-							<key>ConnectionType</key>
-							<string>USB</string>
-							<key>DeviceID</key>
-							<integer>2</integer>
-							<key>LocationID</key>
-							<integer>0</integer>
-							<key>ProductID</key>
-							<integer>4759</integer>
-							<key>SerialNumber</key>
-							<string>220f889780dda462091a65df48b9b6aedb05490f</string>
-							<key>ExtraBoolTrue</key>
-							<true/>
-							<key>ExtraBoolFalse</key>
-							<false/>
-							<key>ExtraData</key>
-							<data>AQID</data>
-							<key>ExtraStrings</key>
-							<array>
-								<string>A</string>
-								<string>B</string>
-							</array>
-						</dict>
-					</dict>
-					</plist>
-				""";
-
-				try {
-					var plist = new Frida.Fruity.Plist.from_xml (xml);
-					assert_true (plist.size == 3);
-					assert_true (plist.get_integer ("DeviceID") == 2);
-					assert_true (plist.get_string ("MessageType") == "Attached");
-
-					var properties = plist.get_dict ("Properties");
-					assert_true (properties.size == 9);
-					assert_true (properties.get_string ("ConnectionType") == "USB");
-					assert_true (properties.get_integer ("DeviceID") == 2);
-					assert_true (properties.get_integer ("LocationID") == 0);
-					assert_true (properties.get_integer ("ProductID") == 4759);
-					assert_true (properties.get_string ("SerialNumber") == "220f889780dda462091a65df48b9b6aedb05490f");
-
-					assert_true (properties.get_boolean ("ExtraBoolTrue") == true);
-					assert_true (properties.get_boolean ("ExtraBoolFalse") == false);
-
-					var extra_data = properties.get_bytes ("ExtraData");
-					assert_true (extra_data.length == 3);
-					assert_true (extra_data[0] == 0x01);
-					assert_true (extra_data[1] == 0x02);
-					assert_true (extra_data[2] == 0x03);
-
-					var extra_strings = properties.get_array ("ExtraStrings");
-					assert_true (extra_strings.length == 2);
-					assert_true (extra_strings.get_string (0) == "A");
-					assert_true (extra_strings.get_string (1) == "B");
-				} catch (Frida.Fruity.PlistError e) {
-					printerr ("%s\n", e.message);
-					assert_not_reached ();
-				}
-			}
-
-			private static void to_xml_yields_complete_document () {
-				var plist = new Frida.Fruity.Plist ();
-				plist.set_string ("MessageType", "Detached");
-				plist.set_integer ("DeviceID", 2);
-
-				var properties = new Frida.Fruity.PlistDict ();
-				properties.set_string ("ConnectionType", "USB");
-				properties.set_integer ("DeviceID", 2);
-				properties.set_boolean ("ExtraBoolTrue", true);
-				properties.set_boolean ("ExtraBoolFalse", false);
-				properties.set_bytes ("ExtraData", new Bytes ({ 0x01, 0x02, 0x03 }));
-				var extra_strings = new Frida.Fruity.PlistArray ();
-				extra_strings.add_string ("A");
-				extra_strings.add_string ("B");
-				properties.set_array ("ExtraStrings", extra_strings);
-				plist.set_dict ("Properties", properties);
-
-				var actual_xml = plist.to_xml ();
-				var expected_xml =
-					"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
-					"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
-					"<plist version=\"1.0\">\n" +
-					"<dict>\n" +
-					"	<key>DeviceID</key>\n" +
-					"	<integer>2</integer>\n" +
-					"	<key>MessageType</key>\n" +
-					"	<string>Detached</string>\n" +
-					"	<key>Properties</key>\n" +
-					"	<dict>\n" +
-					"		<key>ConnectionType</key>\n" +
-					"		<string>USB</string>\n" +
-					"		<key>DeviceID</key>\n" +
-					"		<integer>2</integer>\n" +
-					"		<key>ExtraBoolFalse</key>\n" +
-					"		<false/>\n" +
-					"		<key>ExtraBoolTrue</key>\n" +
-					"		<true/>\n" +
-					"		<key>ExtraData</key>\n" +
-					"		<data>AQID</data>\n" +
-					"		<key>ExtraStrings</key>\n" +
-					"		<array>\n" +
-					"			<string>A</string>\n" +
-					"			<string>B</string>\n" +
-					"		</array>\n" +
-					"	</dict>\n" +
-					"</dict>\n" +
-					"</plist>\n";
-				assert_true (actual_xml == expected_xml);
-			}
-
-#if DARWIN
-			private static void output_matches_apple_implementation () {
-				var request = new Frida.Fruity.Plist ();
-				request.set_string ("Command", "Lookup");
-
-				var options = new Frida.Fruity.PlistDict ();
-				request.set_dict ("ClientOptions", options);
-
-				var attributes = new Frida.Fruity.PlistArray ();
-				options.set_array ("ReturnAttributes", attributes);
-				attributes.add_string ("ApplicationType");
-				attributes.add_string ("IsAppClip");
-				attributes.add_string ("SBAppTags");
-				attributes.add_string ("CFBundleIdentifier");
-				attributes.add_string ("CFBundleDisplayName");
-				attributes.add_string ("CFBundleShortVersionString");
-				attributes.add_string ("CFBundleVersion");
-				attributes.add_string ("Path");
-				attributes.add_string ("Container");
-				attributes.add_string ("GroupContainers");
-				attributes.add_string ("Entitlements");
-
-				var ids = new Frida.Fruity.PlistArray ();
-				options.set_array ("BundleIDs", ids);
-				ids.add_string ("UUU");
-
-				string? error_message;
-
-				string our_xml = request.to_xml ();
-				uint8[] our_bplist = request.to_binary ();
-
-				uint8[]? apple_bplist = to_binary_using_apple_implementation (our_xml.data, out error_message);
-				if (error_message != null)
-					printerr ("Oops: %s\n", error_message);
-				assert_nonnull (apple_bplist);
-				assert_null (error_message);
-
-				/*
-				try {
-					var home_dir = Environment.get_home_dir ();
-					FileUtils.set_data (Path.build_filename (home_dir, "frida-test-apple.plist"), apple_bplist);
-					FileUtils.set_data (Path.build_filename (home_dir, "frida-test-our.plist"), our_bplist);
-				} catch (FileError e) {
-					assert_not_reached ();
-				}
-				*/
-
-				string? apple_xml = to_xml_using_apple_implementation (our_bplist, out error_message);
-				if (error_message != null)
-					printerr ("Oops: %s\n", error_message);
-				assert_nonnull (apple_xml);
-				assert_null (error_message);
-
-				assert_cmpstr (our_xml, EQ, apple_xml);
-				assert_cmpstr (Base64.encode (our_bplist), EQ, Base64.encode (apple_bplist));
-			}
-
-			private extern uint8[]? to_binary_using_apple_implementation (uint8[] data, out string? error_message);
-			private extern string? to_xml_using_apple_implementation (uint8[] data, out string? error_message);
-#endif
-		}
-
 	}
 #endif // HAVE_FRUITY_BACKEND
 
 #if HAVE_DROIDY_BACKEND
 	namespace Droidy {
 
-		private static async void backend (Harness h) {
+		private async void backend (Harness h) {
 			if (!GLib.Test.slow ()) {
 				stdout.printf ("<skipping, run in slow mode with Android device connected> ");
 				h.done ();
@@ -4149,9 +4417,9 @@ namespace Frida.HostSessionTest {
 			Variant? icon = prov.icon;
 			assert_nonnull (icon);
 			var dict = new VariantDict (icon);
-			int64 width, height;
-			assert_true (dict.lookup ("width", "x", out width));
-			assert_true (dict.lookup ("height", "x", out height));
+			uint16 width, height;
+			assert_true (dict.lookup ("width", "q", out width));
+			assert_true (dict.lookup ("height", "q", out height));
 			assert_true (width == 16);
 			assert_true (height == 16);
 			VariantIter image;
@@ -4161,7 +4429,7 @@ namespace Frida.HostSessionTest {
 			try {
 				Cancellable? cancellable = null;
 
-				var session = yield prov.create (null, cancellable);
+				var session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
 				var processes = yield session.enumerate_processes (make_parameters_dict (), cancellable);
 				assert_true (processes.length > 0);
 
@@ -4179,7 +4447,7 @@ namespace Frida.HostSessionTest {
 			h.done ();
 		}
 
-		private static async void injector (Harness h) {
+		private async void injector (Harness h) {
 			if (!GLib.Test.slow ()) {
 				stdout.printf ("<skipping, run in slow mode with Android device connected> ");
 				h.done ();
@@ -4195,9 +4463,9 @@ namespace Frida.HostSessionTest {
 				var gadget_file = File.new_for_path (gadget_path);
 				InputStream gadget = yield gadget_file.read_async (Priority.DEFAULT, cancellable);
 
-				var details = yield Frida.Droidy.Injector.inject (gadget, debuggable_app, device_serial, cancellable);
+				var details = yield Frida.Droidy.Injector.spawn (gadget, debuggable_app, device_serial, cancellable);
 
-				printerr ("inject() => %p\n", details);
+				printerr ("spawn() => %p\n", details);
 			} catch (GLib.Error e) {
 				printerr ("\nFAIL: %s\n\n", e.message);
 			}
@@ -4207,8 +4475,328 @@ namespace Frida.HostSessionTest {
 	}
 #endif // HAVE_DROIDY_BACKEND
 
+#if HAVE_BAREBONE_BACKEND
+	namespace Barebone {
+
+		namespace Manual {
+
+			private async void vz_stub (Harness h) {
+				if (!GLib.Test.slow ()) {
+					stdout.printf ("<skipping, run in slow mode against a running vphone VM> ");
+					h.done ();
+					return;
+				}
+
+				h.disable_timeout ();
+
+				try {
+					uint16 port = 63988;
+					unowned string? port_override = Environment.get_variable ("FRIDA_VZ_STUB_PORT");
+					if (port_override != null)
+						port = (uint16) uint.parse (port_override);
+
+					var connectable = NetworkAddress.parse ("127.0.0.1", port);
+					var connection = yield new SocketClient ().connect_async (connectable);
+
+					var gdb = yield Frida.Barebone.VzStubClient.open (connection);
+
+					printerr ("arch=%s pointer_size=%u\n", gdb.arch.to_nick (), gdb.pointer_size);
+					assert_true (gdb.arch == TargetArch.ARM64);
+					assert_true (gdb.pointer_size == 8);
+					assert_true ("vf-phy-mem-mode" in gdb.features);
+
+					var thread = gdb.exception.thread;
+					uint64 pc = yield thread.read_register ("pc");
+					uint64 sp = yield thread.read_register ("sp");
+					uint64 lr = yield thread.read_register ("lr");
+					printerr ("pc=0x%" + uint64.FORMAT_MODIFIER + "x sp=0x%" + uint64.FORMAT_MODIFIER + "x lr=0x%"
+						+ uint64.FORMAT_MODIFIER + "x\n", pc, sp, lr);
+
+					var code = yield gdb.read_byte_array (pc, 16);
+					var rendered = new StringBuilder ();
+					foreach (uint8 b in code.get_data ())
+						rendered.append_printf ("%02x ", b);
+					printerr ("[pc]: %s\n", rendered.str);
+
+					// Hold the kernel halted for a long wall-clock interval (the VZ stub keeps the
+					// virtual counter free-running while paused), then resume and see if it survives.
+					printerr ("[halt] holding kernel halted for 3s...\n");
+					var hsrc = new TimeoutSource (3000);
+					hsrc.set_callback (vz_stub.callback);
+					hsrc.attach (MainContext.get_thread_default ());
+					yield;
+
+					printerr ("[halt] resuming for 1s\n");
+					yield gdb.resume ();
+					var rsrc = new TimeoutSource (1000);
+					rsrc.set_callback (vz_stub.callback);
+					rsrc.attach (MainContext.get_thread_default ());
+					yield;
+					yield gdb.stop ();
+
+					uint64 pc2 = yield gdb.exception.thread.read_register ("pc");
+					printerr ("[halt] pc after resume=0x%" + uint64.FORMAT_MODIFIER + "x\n", pc2);
+
+					yield gdb.close ();
+
+					h.done ();
+				} catch (GLib.Error e) {
+					printerr ("ERROR: %s\n", e.message);
+					assert_not_reached ();
+				}
+			}
+
+			private async void instrument_the_spawn (Harness h, HostSessionProvider prov,
+					HostSession host_session, HostSpawnInfo info, Cancellable? cancellable) {
+				try {
+					var id = yield host_session.attach (info.pid, make_parameters_dict (), cancellable);
+					var session = yield prov.link_agent_session (host_session, id, h, cancellable);
+
+					var script = yield session.create_script (
+						"const p = (n) => Module.getGlobalExportByName(n);\n" +
+						"const info = new NativeFunction(p('task_info'), 'int',\n" +
+						"  ['uint','int','pointer','pointer']);\n" +
+						"const out = Memory.alloc(64), n = Memory.alloc(4);\n" +
+						"n.writeU32(8);\n" +
+						"info(new NativeFunction(p('mach_task_self'), 'uint', [])(), 17, out, n);\n" +
+						"const all = out.readPointer();\n" +
+						"send(`first breath: pid ${Process.id}, " +
+						"${Process.enumerateModules().length} modules, " +
+						"libSystemInitialized=${all.add(25).readU8()}`);\n" +
+						"setTimeout(() => send(`still here, now ` +\n" +
+						"  `${Process.enumerateModules().length} modules`), 3000);",
+						make_parameters_dict (), cancellable);
+					yield session.load_script (script, cancellable);
+
+					var waited = new Timer ();
+					while (waited.elapsed () < 2.0)
+						yield h.process_events ();
+
+					yield host_session.resume (info.pid, cancellable);
+					while (waited.elapsed () < 6.0)
+						yield h.process_events ();
+
+					if (Environment.get_variable ("FRIDA_BAREBONE_STAY_IN") == null)
+						yield session.close (cancellable);
+				} catch (GLib.Error e) {
+					printerr ("[*] could not get into %u: %s\n", info.pid, e.message);
+				}
+			}
+
+			private string read_script (string path) {
+				try {
+					uint8[] contents;
+					FileUtils.get_data (path, out contents);
+					return (string) contents;
+				} catch (FileError e) {
+					assert_not_reached ();
+				}
+			}
+
+			private async void inject (Harness h) {
+				if (!GLib.Test.slow ()) {
+					stdout.printf ("<skipping, run in slow mode with FRIDA_BAREBONE_CONFIG set> ");
+					h.done ();
+					return;
+				}
+
+				h.disable_timeout ();
+
+				var backend = new BareboneHostSessionBackend ();
+				var prov = yield h.setup_remote_backend (backend);
+
+				try {
+					Cancellable? cancellable = null;
+
+					var timer = new Timer ();
+					var host_session = yield prov.create (new NullHostSessionHub (), null, (status, progress) => {}, cancellable);
+					printerr ("[*] Injected in %u ms\n", (uint) (timer.elapsed () * 1000.0));
+
+					unowned string? program = Environment.get_variable ("FRIDA_BAREBONE_SPAWN");
+					if (program != null) {
+						h.message_from_script.connect ((script_id, message, data) => {
+							printerr ("[*] Message: %s\n", message);
+						});
+
+						var options = HostSpawnOptions ();
+						uint spawned = yield host_session.spawn (program, options, cancellable);
+						printerr ("[*] spawned %u\n", spawned);
+
+						var born = HostSpawnInfo (spawned, program);
+						yield instrument_the_spawn (h, prov, host_session, born, cancellable);
+
+						yield host_session.resume (spawned, cancellable);
+
+						var settling = new Timer ();
+						while (settling.elapsed () < 4.0)
+							yield h.process_events ();
+
+						bool alive = false;
+						foreach (var p in yield host_session.enumerate_processes (
+								make_parameters_dict (), cancellable)) {
+							if (p.pid == spawned)
+								alive = true;
+						}
+						printerr ("[*] %u is %s after being let go\n", spawned,
+							alive ? "still there" : "gone");
+					}
+
+					if (Environment.get_variable ("FRIDA_BAREBONE_GATE") != null) {
+						uint seen = 0;
+						uint attempted = 0;
+						uint instrumented = 0;
+						h.message_from_script.connect ((script_id, message, data) => {
+							printerr ("[*] Message: %s\n", message);
+						});
+						unowned string? wanted = Environment.get_variable ("FRIDA_BAREBONE_GATE");
+						var touched = new Gee.ArrayList<uint> ();
+						var untouched = new Gee.ArrayList<uint> ();
+						host_session.spawn_added.connect ((info) => {
+							printerr ("[*] Spawned: %u %s\n", info.pid, info.identifier);
+							seen++;
+
+							bool ours = (seen % 2) == 1;
+							if (wanted != "1" && info.identifier.contains (wanted) && ours) {
+								attempted++;
+								touched.add (info.pid);
+								instrument_the_spawn.begin (h, prov, host_session, info,
+									cancellable, (obj, res) => {
+										instrumented++;
+										host_session.resume.begin (info.pid, cancellable);
+									});
+								return;
+							}
+
+							if (wanted != "1" && info.identifier.contains (wanted))
+								untouched.add (info.pid);
+							host_session.resume.begin (info.pid, cancellable);
+						});
+
+						yield host_session.enable_spawn_gating (cancellable);
+						printerr ("[*] gating spawns\n");
+
+						var waited = new Timer ();
+						while (waited.elapsed () < 20.0)
+							yield h.process_events ();
+						printerr ("[*] saw %u spawns, tried %u, got into %u of them\n", seen, attempted,
+							instrumented);
+
+						var alive = new Gee.HashSet<uint> ();
+						foreach (var p in yield host_session.enumerate_processes (
+								make_parameters_dict (), cancellable))
+							alive.add (p.pid);
+
+						uint ours_left = 0, theirs_left = 0;
+						foreach (var pid in touched) {
+							if (alive.contains (pid))
+								ours_left++;
+						}
+						foreach (var pid in untouched) {
+							if (alive.contains (pid))
+								theirs_left++;
+						}
+						printerr ("[*] still there: %u of %u we were in, %u of %u we were not\n",
+							ours_left, touched.size, theirs_left, untouched.size);
+
+						yield host_session.disable_spawn_gating (cancellable);
+					}
+
+					unowned string? into = Environment.get_variable ("FRIDA_BAREBONE_ATTACH");
+					uint target = 0;
+					if (into != null) {
+						target = uint.parse (into);
+						if (target == 0) {
+							foreach (var p in yield host_session.enumerate_processes (
+									make_parameters_dict (), cancellable)) {
+								if (p.name == into) {
+									target = p.pid;
+									break;
+								}
+							}
+						}
+					}
+					printerr ("[*] attaching to %u\n", target);
+					var session_id = yield host_session.attach (target, make_parameters_dict (), cancellable);
+					var session = yield prov.link_agent_session (host_session, session_id, h, cancellable);
+
+					string received_message = null;
+					bool waiting = false;
+					var handler = h.message_from_script.connect ((script_id, message, data) => {
+						received_message = message;
+						printerr ("[*] Message: %s\n", message);
+						if (waiting && ("allowed=" in message || "done" in message))
+							inject.callback ();
+					});
+
+					if (Environment.get_variable ("FRIDA_BAREBONE_APPS") != null) {
+						var query = new ApplicationQueryOptions ();
+						query.scope = FULL;
+						var applications = yield host_session.enumerate_applications (
+							query._serialize (), cancellable);
+						printerr ("[*] %u applications\n", applications.length);
+						foreach (var app in applications[0:uint.min (applications.length, 8)])
+							printerr ("[*]   %s %s (pid %u) %s\n", app.identifier, app.name, app.pid,
+								(app.parameters["path"] != null)
+									? app.parameters["path"].get_string () : "");
+					}
+
+					if (Environment.get_variable ("FRIDA_BAREBONE_LIST") != null) {
+						var processes = yield host_session.enumerate_processes (make_parameters_dict (),
+							cancellable);
+						printerr ("[*] %u processes\n", processes.length);
+						foreach (var process in processes[0:uint.min (processes.length, 5)])
+							printerr ("[*]   %u %s\n", process.pid, process.name);
+					}
+
+					string? own_script = Environment.get_variable ("FRIDA_BAREBONE_SCRIPT");
+					string source = (own_script != null)
+						? read_script (own_script)
+						: """
+						const TARGET_PID = 1;
+						const evaluate = DebugSymbol.getFunctionByName('sb_evaluate_internal');
+						const procPid = new NativeFunction(
+							DebugSymbol.getFunctionByName('proc_pid'), 'int', ['pointer']);
+						let allowed = 0;
+						const l = Interceptor.attach(evaluate, {
+							onEnter(args) {
+								const proc = args[2].add(0x10).readPointer();
+								this.forceAllow = procPid(proc) === TARGET_PID;
+							},
+							onLeave(retval) {
+								if (this.forceAllow) {
+									retval.replace(0);
+									allowed++;
+								}
+							}
+						});
+						Interceptor.flush();
+						send('hook live');
+						setTimeout(() => { l.detach(); Interceptor.flush(); send('allowed=' + allowed); }, 3000);
+						""";
+
+					var script_id = yield session.create_script (source, make_parameters_dict (), cancellable);
+					yield session.load_script (script_id, cancellable);
+
+					waiting = true;
+					yield;
+					waiting = false;
+					h.disconnect (handler);
+					assert_true ("allowed=" in received_message || "done" in received_message);
+				} catch (GLib.Error e) {
+					printerr ("ERROR: %s\n", e.message);
+					assert_not_reached ();
+				}
+
+				yield h.teardown_backend (backend);
+
+				h.done ();
+			}
+		}
+	}
+#endif // HAVE_BAREBONE_BACKEND
+
 #if HAVE_LOCAL_BACKEND
-	private static string parse_string_message_payload (string json) {
+	private string parse_string_message_payload (string json) {
 		Json.Object message;
 		try {
 			message = Json.from_string (json).get_object ();

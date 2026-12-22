@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/frida/efni.git
+revision = 7bc14fae6ad66975fc808f460719ef9d1cc01927
+depth = 1
+
+[provide]
+dependency_names = efni-1.0
+

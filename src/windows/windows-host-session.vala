@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class WindowsHostSessionBackend : LocalHostSessionBackend {
 		protected override LocalHostSessionProvider make_provider () {
@@ -29,8 +31,6 @@ namespace Frida {
 			construct;
 		}
 
-		private AgentContainer system_session_container;
-
 		private AgentDescriptor? agent;
 
 		private ApplicationEnumerator application_enumerator = new ApplicationEnumerator ();
@@ -46,6 +46,7 @@ namespace Frida {
 			injector = new Winjector (helper, false, tempdir);
 			injector.uninjected.connect (on_uninjected);
 
+#if HAVE_EMBEDDED_ASSETS
 			agent = new AgentDescriptor (PathTemplate ("<arch>\\frida-agent.dll"),
 				new Bytes.static (Frida.Data.Agent.get_frida_agent_arm64_dll_blob ().data),
 				new Bytes.static (Frida.Data.Agent.get_frida_agent_x86_64_dll_blob ().data),
@@ -66,7 +67,27 @@ namespace Frida {
 				},
 				tempdir
 			);
+#endif
 		}
+
+#if !HAVE_EMBEDDED_ASSETS
+		private static PathTemplate installed_agent_path_template () {
+			return PathTemplate (Frida.agent_path);
+		}
+
+		private static string[] installed_agent_dependencies () {
+			string lib_root = Path.get_dirname (Path.get_dirname (Frida.agent_path));
+			string[] deps = {};
+			foreach (unowned string arch in new string[] { "arm64", "x86_64", "x86" }) {
+				foreach (unowned string name in new string[] { "dbghelp.dll", "symsrv.dll" }) {
+					string p = Path.build_filename (lib_root, arch, name);
+					if (FileUtils.test (p, EXISTS))
+						deps += p;
+				}
+			}
+			return deps;
+		}
+#endif
 
 		public override async void close (Cancellable? cancellable) throws IOError {
 			yield base.close (cancellable);
@@ -79,11 +100,6 @@ namespace Frida {
 
 			injector.uninjected.disconnect (on_uninjected);
 			yield injector.close (cancellable);
-
-			if (system_session_container != null) {
-				yield system_session_container.destroy (cancellable);
-				system_session_container = null;
-			}
 
 			foreach (var process in process_by_pid.values)
 				process.close ();
@@ -98,7 +114,11 @@ namespace Frida {
 
 		protected override async AgentSessionProvider create_system_session_provider (Cancellable? cancellable,
 				out DBusConnection connection) throws Error, IOError {
+#if HAVE_EMBEDDED_ASSETS
 			var path_template = agent.get_path_template ();
+#else
+			var path_template = installed_agent_path_template ();
+#endif
 
 			unowned string arch;
 			switch (Gum.NATIVE_CPU) {
@@ -117,11 +137,11 @@ namespace Frida {
 
 			var agent_path = path_template.expand (arch);
 
-			system_session_container = yield AgentContainer.create (agent_path, cancellable);
+			var container = yield obtain_shared_agent_container (agent_path, cancellable);
 
-			connection = system_session_container.connection;
+			connection = container.connection;
 
-			return system_session_container;
+			return container;
 		}
 
 		public override async HostApplicationInfo get_frontmost_application (HashTable<string, Variant> options,
@@ -139,7 +159,8 @@ namespace Frida {
 			return yield process_enumerator.enumerate_processes (ProcessQueryOptions._deserialize (options));
 		}
 
-		public override async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+		public override async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+				Cancellable? cancellable) throws Error, IOError {
 			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
 		}
 
@@ -225,8 +246,15 @@ namespace Frida {
 			var stream_request = Pipe.open (t.local_address, cancellable);
 
 			var winjector = injector as Winjector;
+#if HAVE_EMBEDDED_ASSETS
 			var id = yield winjector.inject_library_resource (pid, agent, "frida_agent_main",
 				make_agent_parameters (pid, t.remote_address, options), cancellable);
+#else
+			var id = yield winjector.inject_library_file_with_template (pid,
+				installed_agent_path_template (), "frida_agent_main",
+				make_agent_parameters (pid, t.remote_address, options),
+				installed_agent_dependencies (), cancellable);
+#endif
 			injectee_by_pid[pid] = id;
 
 			transport = t;
@@ -234,8 +262,13 @@ namespace Frida {
 			return stream_request;
 		}
 
+		protected override Gum.ProcessMemory open_process_memory (uint pid) throws Error {
+			return _open_process_memory (pid);
+		}
+
 		public extern ChildProcess _spawn (string path, HostSpawnOptions options) throws Error;
 		public extern static bool _process_is_alive (uint pid);
+		public extern static Gum.ProcessMemory _open_process_memory (uint pid) throws Error;
 	}
 
 	public sealed class ChildProcess : Object {
@@ -297,26 +330,5 @@ namespace Frida {
 		}
 
 		public extern void _do_resume ();
-	}
-
-	public sealed class StdioPipes : Object {
-		public OutputStream input {
-			get;
-			construct;
-		}
-
-		public InputStream output {
-			get;
-			construct;
-		}
-
-		public InputStream error {
-			get;
-			construct;
-		}
-
-		public StdioPipes (OutputStream input, InputStream output, InputStream error) {
-			Object (input: input, output: output, error: error);
-		}
 	}
 }

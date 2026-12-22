@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public int main (string[] args) {
 		Posix.setsid ();
@@ -44,6 +46,7 @@ namespace Frida {
 		construct {
 			backend.idle.connect (on_backend_idle);
 			backend.output.connect (on_backend_output);
+			backend.gating_cancelled.connect (on_backend_gating_cancelled);
 			backend.spawn_added.connect (on_backend_spawn_added);
 			backend.spawn_removed.connect (on_backend_spawn_removed);
 			backend.injected.connect (on_backend_injected);
@@ -93,6 +96,7 @@ namespace Frida {
 			}
 			backend.idle.disconnect (on_backend_idle);
 			backend.output.disconnect (on_backend_output);
+			backend.gating_cancelled.disconnect (on_backend_gating_cancelled);
 			backend.spawn_added.disconnect (on_backend_spawn_added);
 			backend.spawn_removed.disconnect (on_backend_spawn_removed);
 			backend.injected.disconnect (on_backend_injected);
@@ -111,7 +115,11 @@ namespace Frida {
 
 		private async void start () {
 			try {
-				connection = yield new DBusConnection.for_address (parent_address,
+				int fd = int.parse (parent_address.substring ("socket-fd:".length));
+				var sock = new Socket.from_fd (fd);
+				IOStream stream = SocketConnection.factory_create_connection (sock);
+
+				connection = yield new DBusConnection (stream, null,
 					AUTHENTICATION_CLIENT | DELAY_MESSAGE_PROCESSING);
 				connection.on_closed.connect (on_connection_closed);
 
@@ -143,8 +151,8 @@ namespace Frida {
 				shutdown.begin ();
 		}
 
-		public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
-			yield backend.enable_spawn_gating (cancellable);
+		public async void enable_spawn_gating (SpawnGatingScope scope, Cancellable? cancellable) throws Error, IOError {
+			yield backend.enable_spawn_gating (scope, cancellable);
 		}
 
 		public async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
@@ -156,7 +164,12 @@ namespace Frida {
 		}
 
 		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
-			return yield backend.spawn (path, options, cancellable);
+			return yield backend.spawn (path, options, null, null, null, cancellable);
+		}
+
+		public async uint spawn_with_stdio (string path, HostSpawnOptions options, UnixInputStream stdin_stream,
+				UnixOutputStream stdout_stream, UnixOutputStream stderr_stream, Cancellable? cancellable) throws Error, IOError {
+			return yield backend.spawn (path, options, stdin_stream, stdout_stream, stderr_stream, cancellable);
 		}
 
 		public async void launch (string identifier, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
@@ -195,6 +208,10 @@ namespace Frida {
 			yield backend.kill_application (identifier, cancellable);
 		}
 
+		public async uint lookup_pid (string identifier, Cancellable? cancellable) throws Error, IOError {
+			return yield backend.lookup_pid (identifier, cancellable);
+		}
+
 		public async uint inject_library_file (uint pid, string path, string entrypoint, string data, Cancellable? cancellable)
 				throws Error, IOError {
 			return yield backend.inject_library_file (pid, path, entrypoint, data, cancellable);
@@ -203,6 +220,24 @@ namespace Frida {
 		public async uint inject_library_blob (uint pid, string name, MappedLibraryBlob blob, string entrypoint, string data,
 				Cancellable? cancellable) throws Error, IOError {
 			return yield backend.inject_library_blob (pid, name, blob, entrypoint, data, cancellable);
+		}
+
+		public async MappedLibraryBlob mmap_library (UnixInputStream memory, uint64 size, Cancellable? cancellable)
+				throws Error, IOError {
+			void * address = Posix.mmap (null, (size_t) size, Posix.PROT_READ, Posix.MAP_SHARED, memory.fd, 0);
+			if (address == Posix.MAP_FAILED)
+				throw new Error.PERMISSION_DENIED ("Unable to map library: %s", strerror (errno));
+
+			unowned uint8[] data = (uint8[]) address;
+			data.length = (int) size;
+			try {
+				MappedLibraryBlob? blob = yield backend.try_mmap (new Bytes.static (data), cancellable);
+				if (blob == null)
+					throw new Error.NOT_SUPPORTED ("Mapping libraries is not supported by this build");
+				return blob;
+			} finally {
+				Posix.munmap (address, (size_t) size);
+			}
 		}
 
 		public async void demonitor (uint id, Cancellable? cancellable) throws Error, IOError {
@@ -231,6 +266,10 @@ namespace Frida {
 
 		private void on_backend_output (uint pid, int fd, uint8[] data) {
 			output (pid, fd, data);
+		}
+
+		private void on_backend_gating_cancelled () {
+			gating_cancelled ();
 		}
 
 		private void on_backend_spawn_added (HostSpawnInfo info) {

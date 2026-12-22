@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
 import platform
@@ -30,10 +29,10 @@ FRIDA_ABI_TO_GO_ARCH = {
     "x86_64": "amd64",
 }
 
-FRIDA_ABI_TO_MINGW_FLAVOR = {
-    "arm64": "clangarm64",
-    "x86": "mingw32",
-    "x86_64": "mingw64",
+FRIDA_ABI_TO_MINGW_FLAVORS = {
+    "arm64": ["clangarm64"],
+    "x86": ["mingw32"],
+    "x86_64": ["ucrt64", "mingw64"],
 }
 
 FRIDA_ABI_TO_MINGW_ARCH = {
@@ -51,28 +50,37 @@ def main(argv: List[str]):
     args = argv[1:]
     go = Path(args.pop(0))
     host_os = args.pop(0)
+    host_os_family = args.pop(0)
     host_abi = args.pop(0)
+    libc = args.pop(0)
+    exe_suffix = args.pop(0)
     shlib_suffix = args.pop(0)
     cc_id = args.pop(0)
+    assets_mode = args.pop(0)
     cc_cmd_array = pop_cmd_array_arg(args)
     ar_cmd_array = pop_cmd_array_arg(args)
     nm_cmd_array = pop_cmd_array_arg(args)
     ranlib_cmd_array = pop_cmd_array_arg(args)
 
     try:
-        config = detect_config(
+        mode, config = detect_config(
             go,
             host_os,
+            host_os_family,
             host_abi,
+            libc,
+            exe_suffix,
             shlib_suffix,
             cc_id,
+            assets_mode,
             cc_cmd_array,
             ar_cmd_array,
             nm_cmd_array,
             ranlib_cmd_array,
         )
         print("ok")
-        print(config["mode"], base64.b64encode(json.dumps(config).encode("utf-8")).decode("ascii"))
+        print(mode)
+        print(json.dumps(config))
     except Exception as e:
         print("error")
         print(str(e).replace("\n", "\\n"))
@@ -95,14 +103,18 @@ def pop_cmd_array_arg(args: List[str]) -> List[str]:
 def detect_config(
     go: Path,
     host_os: str,
+    host_os_family: str,
     host_abi: str,
+    libc: str,
+    exe_suffix: str,
     shlib_suffix: str,
     cc_id: str,
+    assets_mode: str,
     cc_cmd_array: List[str],
     ar_cmd_array: Optional[List[str]],
     nm_cmd_array: Optional[List[str]],
     ranlib_cmd_array: Optional[List[str]],
-) -> dict:
+) -> Tuple[str, dict]:
     source_root = Path(os.environ["MESON_SOURCE_ROOT"])
     build_root = Path(os.environ["MESON_BUILD_ROOT"])
     subdir = Path(os.environ["MESON_SUBDIR"])
@@ -163,7 +175,18 @@ def detect_config(
     env["GOOS"] = goos
     env["GOARCH"] = goarch
 
-    mode = "c-shared" if host_os == "android" else "c-archive"
+    apple_non_macos = host_os_family == "darwin" and host_os != "macos"
+    if apple_non_macos:
+        mode = "c-archive"
+    elif libc == "musl":
+        mode = "pie"
+    elif host_os == "android" or assets_mode == "installed":
+        mode = "c-shared"
+    else:
+        mode = "c-archive"
+
+    if mode == "pie":
+        extra_go_args += ["-tags=frida_compiler_backend_executable"]
 
     try:
         run(go, "build", f"-buildmode={mode}", "-o", "cgotest.a", "-buildvcs=false")
@@ -173,7 +196,9 @@ def detect_config(
     config = {
         "mode": mode,
         "os": host_os,
+        "os_family": goos,
         "abi": host_abi,
+        "exe_suffix": exe_suffix,
         "shlib_suffix": shlib_suffix,
         "extra_go_args": extra_go_args,
         "env": env,
@@ -183,7 +208,8 @@ def detect_config(
     }
     if mingw is not None:
         config["mingw"] = mingw
-    return config
+
+    return config["mode"], config
 
 
 class BuildError(Exception):
@@ -217,27 +243,19 @@ class MinGWToolchain:
             if not msys_prefix.exists():
                 msys_prefix = None
 
-        if msys_prefix is not None:
-            flavor = host_abi_to_mingw_flavor(host_abi)
-            mingw_prefix = msys_prefix / flavor
-            if not mingw_prefix.exists():
-                mingw_prefix = None
-        else:
-            mingw_prefix = None
-
         mingw_cc = host_abi_to_mingw_cc(host_abi)
 
-        if mingw_prefix is not None:
-            mingw_bindir = mingw_prefix / "bin"
-            cc_path = mingw_bindir / f"{mingw_cc}.exe"
-            if not cc_path.exists():
-                cc_path = None
-        else:
+        cc_path = None
+        if msys_prefix is not None:
+            candidates = [msys_prefix / flavor / "bin" / f"{mingw_cc}.exe"
+                          for flavor in host_abi_to_mingw_flavors(host_abi)]
+            cc_path = next((path for path in candidates if path.exists()), None)
+        if cc_path is None:
             raw_cc_path = shutil.which(mingw_cc)
             cc_path = Path(raw_cc_path) if raw_cc_path is not None else None
-            if cc_path is not None:
-                mingw_bindir = cc_path.parent
-                mingw_prefix = mingw_bindir.parent
+        if cc_path is not None:
+            mingw_bindir = cc_path.parent
+            mingw_prefix = mingw_bindir.parent
 
         if cc_path is None:
             raise MinGWNotFoundError(
@@ -301,9 +319,9 @@ class MinGWNotFoundError(Exception):
     pass
 
 
-def host_abi_to_mingw_flavor(abi: str) -> str:
+def host_abi_to_mingw_flavors(abi: str) -> List[str]:
     try:
-        return FRIDA_ABI_TO_MINGW_FLAVOR[abi]
+        return FRIDA_ABI_TO_MINGW_FLAVORS[abi]
     except KeyError:
         raise MinGWNotFoundError(f"unsupported host_abi: {abi}")
 

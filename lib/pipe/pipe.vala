@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class PipeTransport : Object {
 		public string local_address {
@@ -109,6 +111,8 @@ namespace Frida {
 			return _close_backend (backend);
 		}
 
+		public extern static string transfer_to_process (string address, void * process, out void * remote_pipe) throws IOError;
+
 		protected extern static void * _create_backend (string address) throws IOError;
 		protected extern static void _destroy_backend (void * backend);
 		protected extern static bool _close_backend (void * backend) throws IOError;
@@ -157,7 +161,7 @@ namespace Frida {
 				UnixSocketAddressType type = UnixSocketAddress.abstract_names_supported ()
 					? UnixSocketAddressType.ABSTRACT
 					: UnixSocketAddressType.PATH;
-				var server_address = new UnixSocketAddress.with_type (path, -1, type);
+				var server_address = new UnixSocketAddress.with_type (path.to_utf8 (), type);
 
 				if (role == "server") {
 					var socket = new Socket (SocketFamily.UNIX, SocketType.STREAM, SocketProtocol.DEFAULT);

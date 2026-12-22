@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class LinuxHelperProcess : Object, LinuxHelper {
 		public TemporaryDirectory tempdir {
@@ -36,15 +38,28 @@ namespace Frida {
 			_resource_store = null;
 		}
 
+		public async void preload (Cancellable? cancellable) throws IOError {
+			try {
+				yield obtain_for_64bit (cancellable);
+			} catch (Error e) {
+			}
+
+			try {
+				yield obtain_for_32bit (cancellable);
+			} catch (Error e) {
+			}
+		}
+
 		private ResourceStore get_resource_store () throws Error {
 			if (_resource_store == null)
-				_resource_store = new ResourceStore (tempdir);
+				_resource_store = new ResourceStore ();
 			return _resource_store;
 		}
 
-		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
+		public async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+				UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError {
 			var helper = yield obtain_for_path (path, cancellable);
-			return yield helper.spawn (path, options, cancellable);
+			return yield helper.spawn (path, options, stdin_stream, stdout_stream, stderr_stream, cancellable);
 		}
 
 		public async void prepare_exec_transition (uint pid, Cancellable? cancellable) throws Error, IOError {
@@ -62,7 +77,7 @@ namespace Frida {
 			yield helper.cancel_exec_transition (pid, cancellable);
 		}
 
-		public async void await_syscall (uint pid, LinuxSyscall mask, Cancellable? cancellable) throws Error, IOError {
+		public async void await_syscall (uint pid, LinuxSyscallMask mask, Cancellable? cancellable) throws Error, IOError {
 			var helper = yield obtain_for_pid (pid, cancellable);
 			yield helper.await_syscall (pid, mask, cancellable);
 		}
@@ -189,6 +204,10 @@ namespace Frida {
 
 		private async LinuxHelper obtain_for_32bit (Cancellable? cancellable) throws Error, IOError {
 			if (factory32 == null) {
+#if ANDROID
+				if (sizeof (void *) == 8 && _query_android_system_property ("ro.product.cpu.abilist32") == "")
+					throw new Error.NOT_SUPPORTED ("Android system does not support 32-bit processes");
+#endif
 				var store = get_resource_store ();
 				if (sizeof (void *) != 4 && store.helper32 == null)
 					throw new Error.NOT_SUPPORTED ("Unable to handle 32-bit processes due to build configuration");
@@ -326,7 +345,7 @@ namespace Frida {
 
 				service = new SocketService ();
 				SocketAddress effective_address;
-				service.add_address (new UnixSocketAddress.with_type (socket_path, -1, ABSTRACT),
+				service.add_address (new UnixSocketAddress.with_type (socket_path.to_utf8 (), ABSTRACT),
 					SocketType.STREAM, SocketProtocol.DEFAULT, null, out effective_address);
 				service.start ();
 
@@ -363,7 +382,12 @@ namespace Frida {
 				} catch (Error e) {
 					string[] argv = { helper_file.path, socket_address };
 
-					GLib.SpawnFlags flags = GLib.SpawnFlags.LEAVE_DESCRIPTORS_OPEN | /* GLib.SpawnFlags.CLOEXEC_PIPES */ 256;
+					GLib.SpawnFlags flags =
+						GLib.SpawnFlags.LEAVE_DESCRIPTORS_OPEN |
+						GLib.SpawnFlags.STDOUT_TO_DEV_NULL |
+						GLib.SpawnFlags.STDERR_TO_DEV_NULL |
+						/* GLib.SpawnFlags.STDIN_FROM_DEV_NULL */ 2048 |
+						/* GLib.SpawnFlags.CLOEXEC_PIPES */ 256;
 					GLib.Process.spawn_async (null, argv, envp, flags, null, out pending_pid);
 				}
 
@@ -482,8 +506,11 @@ namespace Frida {
 			proxy.uninjected.disconnect (on_uninjected);
 		}
 
-		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
+		public async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+				UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError {
 			try {
+				if (stdin_stream != null)
+					return yield proxy.spawn_with_stdio (path, options, stdin_stream, stdout_stream, stderr_stream, cancellable);
 				return yield proxy.spawn (path, options, cancellable);
 			} catch (GLib.Error e) {
 				throw_dbus_error (e);
@@ -514,7 +541,7 @@ namespace Frida {
 			}
 		}
 
-		public async void await_syscall (uint pid, LinuxSyscall mask, Cancellable? cancellable) throws Error, IOError {
+		public async void await_syscall (uint pid, LinuxSyscallMask mask, Cancellable? cancellable) throws Error, IOError {
 			try {
 				yield proxy.await_syscall (pid, mask, cancellable);
 			} catch (GLib.Error e) {
@@ -607,11 +634,6 @@ namespace Frida {
 	}
 
 	private sealed class ResourceStore {
-		public TemporaryDirectory tempdir {
-			get;
-			private set;
-		}
-
 		public HelperFile? helper32 {
 			get;
 			private set;
@@ -622,19 +644,29 @@ namespace Frida {
 			private set;
 		}
 
-		public ResourceStore (TemporaryDirectory tempdir) throws Error {
-			this.tempdir = tempdir;
+#if HAVE_EMBEDDED_ASSETS
+		private ResourceDirectory? resources;
+#endif
 
+		public ResourceStore () throws Error {
 #if HAVE_EMBEDDED_ASSETS
 			var blob32 = Frida.Data.Helper.get_frida_helper_32_blob ();
-			if (blob32.data.length > 0)
-				helper32 = make_temporary_helper ("frida-helper-32", blob32.data);
-
 			var blob64 = Frida.Data.Helper.get_frida_helper_64_blob ();
+
+			if (!MemoryFileDescriptor.is_supported ()) {
+				resources = ResourceDirectory.open ({
+					"frida-helper-32 " + blob32.digest,
+					"frida-helper-64 " + blob64.digest,
+				});
+			}
+
+			if (blob32.data.length > 0)
+				helper32 = make_helper ("frida-helper-32", blob32);
+
 			if (blob64.data.length > 0)
-				helper64 = make_temporary_helper ("frida-helper-64", blob64.data);
+				helper64 = make_helper ("frida-helper-64", blob64);
 #else
-			var tpl = PathTemplate (Config.FRIDA_HELPER_PATH);
+			var tpl = PathTemplate (Frida.helper_path);
 			string path = tpl.expand ((sizeof (void *) == 8) ? "32" : "64");
 			HelperFile file = new InstalledHelperFile.for_path (path);
 			if (sizeof (void *) == 8)
@@ -645,16 +677,11 @@ namespace Frida {
 		}
 
 #if HAVE_EMBEDDED_ASSETS
-		private HelperFile make_temporary_helper (string name, uint8[] data) throws Error {
-			if (MemoryFileDescriptor.is_supported ())
-				return new MemoryHelperFile (name, new Bytes.static (data));
+		private HelperFile make_helper (string name, Frida.Data.Helper.Blob blob) throws Error {
+			if (resources == null)
+				return new MemoryHelperFile (name, new Bytes.static (blob.data));
 
-			var helper = new TemporaryHelperFile (
-				new TemporaryFile.from_stream (name,
-					new MemoryInputStream.from_data (data, null),
-					tempdir));
-			FileUtils.chmod (helper.path, 0700);
-			return helper;
+			return new InstalledHelperFile.for_path (resources.provide (name, new Bytes.static (blob.data), blob.digest, 0700));
 		}
 #endif
 	}

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <gio/gunixmounts.h>
+#include <gum/gum.h>
 
 typedef struct _FridaEnumerateProcessesOperation FridaEnumerateProcessesOperation;
 
@@ -14,6 +15,7 @@ struct _FridaEnumerateProcessesOperation
 };
 
 static void frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op);
+static GVariant * frida_parse_cmdline_argv (const gchar * cmdline_data, gsize cmdline_length);
 static gboolean frida_is_directory_noexec (const gchar * directory);
 static gchar * frida_get_application_directory (void);
 static gboolean frida_add_process_metadata (GHashTable * parameters, const gchar * proc_entry_name);
@@ -85,6 +87,8 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
   gchar * program_path = NULL;
   gchar * cmdline_path = NULL;
   gchar * cmdline_data = NULL;
+  gsize cmdline_length = 0;
+  GVariant * argv = NULL;
   gchar * name = NULL;
 
   proc_name = g_strdup_printf ("%u", pid);
@@ -99,9 +103,11 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
 
   cmdline_path = g_build_filename ("/proc", proc_name, "cmdline", NULL);
 
-  g_file_get_contents (cmdline_path, &cmdline_data, NULL, NULL);
+  g_file_get_contents (cmdline_path, &cmdline_data, &cmdline_length, NULL);
   if (cmdline_data == NULL)
     goto beach;
+
+  argv = frida_parse_cmdline_argv (cmdline_data, cmdline_length);
 
   if (g_str_has_prefix (cmdline_data, "/proc/"))
   {
@@ -128,6 +134,9 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
     g_hash_table_insert (info.parameters, g_strdup ("path"),
         g_variant_ref_sink (g_variant_new_take_string (g_steal_pointer (&program_path))));
 
+    if (argv != NULL)
+      g_hash_table_insert (info.parameters, g_strdup ("argv"), g_variant_ref_sink (g_steal_pointer (&argv)));
+
     still_alive = frida_add_process_metadata (info.parameters, proc_name);
   }
 
@@ -137,12 +146,38 @@ frida_collect_process_info (guint pid, FridaEnumerateProcessesOperation * op)
     frida_host_process_info_destroy (&info);
 
 beach:
+  g_clear_pointer (&argv, g_variant_unref);
   g_free (name);
   g_free (cmdline_data);
   g_free (cmdline_path);
   g_free (program_path);
   g_free (exe_path);
   g_free (proc_name);
+}
+
+static GVariant *
+frida_parse_cmdline_argv (const gchar * cmdline_data, gsize cmdline_length)
+{
+  GVariantBuilder builder;
+  const gchar * cursor, * end;
+
+  if (cmdline_length == 0)
+    return NULL;
+
+  g_variant_builder_init (&builder, G_VARIANT_TYPE ("as"));
+
+  cursor = cmdline_data;
+  end = cmdline_data + cmdline_length;
+  while (cursor != end)
+  {
+    gsize arg_length = strnlen (cursor, end - cursor);
+    g_variant_builder_add_value (&builder, g_variant_new_take_string (g_strndup (cursor, arg_length)));
+    cursor += arg_length;
+    if (cursor != end)
+      cursor++;
+  }
+
+  return g_variant_builder_end (&builder);
 }
 
 void
@@ -239,10 +274,15 @@ frida_add_process_metadata (GHashTable * parameters, const gchar * proc_entry_na
     if (g_str_has_prefix (line, "Uid:"))
     {
       uid_t uid;
+      GVariant * user;
 
       sscanf (line + 4, "%*u %u %*u %*u", &uid);
 
-      g_hash_table_insert (parameters, g_strdup ("user"), frida_uid_to_name (uid));
+      g_hash_table_insert (parameters, g_strdup ("uid"), g_variant_ref_sink (g_variant_new_uint32 (uid)));
+
+      user = frida_uid_to_name (uid);
+      if (user != NULL)
+        g_hash_table_insert (parameters, g_strdup ("user"), user);
 
       break;
     }
@@ -343,25 +383,47 @@ frida_query_boot_time (void)
 static GVariant *
 frida_uid_to_name (uid_t uid)
 {
-  GVariant * name;
-  static size_t buffer_size = 0;
+  GVariant * name = NULL;
+  static size_t cached_buffer_size = 0;
   char * buffer;
+  size_t buffer_size;
   struct passwd pwd, * entry;
 
-  if (buffer_size == 0)
-    buffer_size = sysconf (_SC_GETPW_R_SIZE_MAX);
+  if (cached_buffer_size == 0)
+  {
+    long limit = sysconf (_SC_GETPW_R_SIZE_MAX);
+    if (limit != -1)
+      cached_buffer_size = limit;
+    else
+      cached_buffer_size = 1024;
+  }
 
-  buffer = g_malloc (buffer_size);
+  buffer = NULL;
+  buffer_size = cached_buffer_size;
 
-  entry = NULL;
-  getpwuid_r (uid, &pwd, buffer, buffer_size, &entry);
+  while (TRUE)
+  {
+    int res;
 
-  if (entry != NULL)
-    name = g_variant_new_string (entry->pw_name);
-  else
-    name = g_variant_new_take_string (g_strdup_printf ("%u", uid));
-  name = g_variant_ref_sink (name);
+    buffer = g_realloc (buffer, buffer_size);
+    entry = NULL;
 
+    res = getpwuid_r (uid, &pwd, buffer, buffer_size, &entry);
+    if (res == 0)
+      break;
+
+    if (res != ERANGE)
+      goto beach;
+
+    buffer_size *= 2;
+  }
+
+  if (entry == NULL)
+    goto beach;
+
+  name = g_variant_ref_sink (g_variant_new_string (entry->pw_name));
+
+beach:
   g_free (buffer);
 
   return name;

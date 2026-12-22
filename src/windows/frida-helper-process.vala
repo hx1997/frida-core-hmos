@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class WindowsHelperProcess : Object, WindowsHelper {
 		public TemporaryDirectory tempdir {
@@ -49,7 +51,7 @@ namespace Frida {
 
 		private ResourceStore get_resource_store () throws Error {
 			if (_resource_store == null)
-				_resource_store = new ResourceStore (tempdir);
+				_resource_store = new ResourceStore ();
 			return _resource_store;
 		}
 
@@ -91,6 +93,47 @@ namespace Frida {
 					"Unable to access process with pid %u from the current user account".printf (pid));
 			}
 			yield elevated_helper.inject_library_file (pid, path_template, entrypoint, data, dependencies, id, cancellable);
+		}
+
+		public async void inject_library_section (uint pid, uint source_pid, LibrarySection library,
+				LibrarySection[] dependencies, string entrypoint, string data, uint id, Cancellable? cancellable) throws Error, IOError {
+			bool permission_denied = false;
+			try {
+				if (cpu_type_from_pid (pid) == Gum.NATIVE_CPU) {
+					yield inprocess_backend.inject_library_section (pid, source_pid, library, dependencies, entrypoint, data,
+						id, cancellable);
+					return;
+				}
+			} catch (Error e) {
+				if (e is Error.PERMISSION_DENIED)
+					permission_denied = true;
+				else
+					throw e;
+			}
+
+			if (!permission_denied && !_elevated_factory.running) {
+				var normal_factory = get_normal_factory ();
+				var normal_helper = yield normal_factory.obtain (cancellable);
+				try {
+					yield normal_helper.inject_library_section (pid, source_pid, library, dependencies, entrypoint, data,
+						id, cancellable);
+					return;
+				} catch (Error e) {
+					if (!(e is Error.PERMISSION_DENIED))
+						throw e;
+				}
+			}
+
+			var elevated_factory = get_elevated_factory ();
+			HelperInstance elevated_helper;
+			try {
+				elevated_helper = yield elevated_factory.obtain (cancellable);
+			} catch (Error elevate_error) {
+				throw new Error.PERMISSION_DENIED (
+					"Unable to access process with pid %u from the current user account".printf (pid));
+			}
+			yield elevated_helper.inject_library_section (pid, source_pid, library, dependencies, entrypoint, data, id,
+				cancellable);
 		}
 
 		private void on_uninjected (uint id) {
@@ -171,10 +214,10 @@ namespace Frida {
 
 			try {
 				string level_str = (level == PrivilegeLevel.ELEVATED) ? "ELEVATED" : "NORMAL";
-				void * process = spawn (resource_store.native_helper.path,
+				void * process = spawn (resource_store.native_helper_path,
 					"MANAGER %s %s".printf (level_str, transport.remote_address),
 					level);
-				instance = new HelperInstance (resource_store.helpers, transport, stream_request, process);
+				instance = new HelperInstance (transport, stream_request, process);
 			} catch (Error e) {
 				error = e;
 			}
@@ -241,7 +284,6 @@ namespace Frida {
 			}
 		}
 
-		private Gee.Collection<TemporaryFile> helpers;
 		private PipeTransport transport;
 		private Future<IOStream> stream_request;
 		private DBusConnection connection;
@@ -250,9 +292,7 @@ namespace Frida {
 
 		private Gee.Set<uint> injectee_ids = new Gee.HashSet<uint> ();
 
-		public HelperInstance (Gee.Collection<TemporaryFile> helpers, PipeTransport transport, Future<IOStream> stream_request,
-				void * process) {
-			this.helpers = helpers;
+		public HelperInstance (PipeTransport transport, Future<IOStream> stream_request, void * process) {
 			this.transport = transport;
 			this.stream_request = stream_request;
 			this.process = process;
@@ -356,6 +396,16 @@ namespace Frida {
 			}
 		}
 
+		public async void inject_library_section (uint pid, uint source_pid, LibrarySection library,
+				LibrarySection[] dependencies, string entrypoint, string data, uint id, Cancellable? cancellable) throws Error, IOError {
+			try {
+				yield proxy.inject_library_section (pid, source_pid, library, dependencies, entrypoint, data, id, cancellable);
+				injectee_ids.add (id);
+			} catch (GLib.Error e) {
+				throw_dbus_error (e);
+			}
+		}
+
 		private void on_uninjected (uint id) {
 			injectee_ids.remove (id);
 
@@ -367,43 +417,65 @@ namespace Frida {
 	}
 
 	private sealed class ResourceStore {
-		public TemporaryFile native_helper {
+		public string native_helper_path {
 			get;
 			private set;
 		}
 
-		public Gee.Collection<TemporaryFile> helpers {
-			get;
-			private set;
-			default = new Gee.ArrayList<TemporaryFile> ();
-		}
-
-		public ResourceStore (TemporaryDirectory tempdir) throws Error {
-			var helper_arm64 = add_helper ("arm64", Frida.Data.Helper.get_frida_helper_arm64_exe_blob (), tempdir);
-			var helper_x86_64 = add_helper ("x86_64", Frida.Data.Helper.get_frida_helper_x86_64_exe_blob (), tempdir);
-			var helper_x86 = add_helper ("x86", Frida.Data.Helper.get_frida_helper_x86_exe_blob (), tempdir);
+		public ResourceStore () throws Error {
+#if HAVE_EMBEDDED_ASSETS
+			var blob_arm64 = Frida.Data.Helper.get_frida_helper_arm64_exe_blob ();
+			var blob_x86_64 = Frida.Data.Helper.get_frida_helper_x86_64_exe_blob ();
+			var blob_x86 = Frida.Data.Helper.get_frida_helper_x86_exe_blob ();
+			var resources = ResourceDirectory.open ({
+				helper_filename ("arm64") + " " + blob_arm64.digest,
+				helper_filename ("x86_64") + " " + blob_x86_64.digest,
+				helper_filename ("x86") + " " + blob_x86.digest,
+			});
+			string helper_arm64 = add_helper (resources, "arm64", blob_arm64);
+			string helper_x86_64 = add_helper (resources, "x86_64", blob_x86_64);
+			string helper_x86 = add_helper (resources, "x86", blob_x86);
 
 			switch (Gum.Windows.query_native_cpu_type ()) {
 				case ARM64:
-					native_helper = helper_arm64;
+					native_helper_path = helper_arm64;
 					break;
 				case AMD64:
-					native_helper = helper_x86_64;
+					native_helper_path = helper_x86_64;
 					break;
 				case IA32:
-					native_helper = helper_x86;
+					native_helper_path = helper_x86;
 					break;
 				default:
 					assert_not_reached ();
 			}
+#else
+			string native_arch;
+			switch (Gum.Windows.query_native_cpu_type ()) {
+				case IA32:
+					native_arch = "x86";
+					break;
+				case AMD64:
+					native_arch = "x86_64";
+					break;
+				case ARM64:
+					native_arch = "arm64";
+					break;
+				default:
+					assert_not_reached ();
+			}
+			native_helper_path = PathTemplate (Frida.helper_path).expand (native_arch);
+#endif
 		}
 
-		private TemporaryFile add_helper (string name, Frida.Data.Helper.Blob blob, TemporaryDirectory tempdir) throws Error {
-			var file = new TemporaryFile.from_stream (@"frida-helper-$name.exe",
-				new MemoryInputStream.from_data (blob.data, null),
-				tempdir);
-			helpers.add (file);
-			return file;
+#if HAVE_EMBEDDED_ASSETS
+		private static string add_helper (ResourceDirectory resources, string arch, Frida.Data.Helper.Blob blob) throws Error {
+			return resources.provide (helper_filename (arch), new Bytes.static (blob.data), blob.digest, 0755);
 		}
+
+		private static string helper_filename (string arch) {
+			return @"frida-helper-$arch.exe";
+		}
+#endif
 	}
 }

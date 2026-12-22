@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import shutil
@@ -10,7 +9,7 @@ from typing import List
 
 
 def main(argv):
-    go_config = json.loads(base64.b64decode(argv[1]).decode("utf-8"))
+    go_config = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
     output_dir, priv_dir, go, npm, *inputs = [Path(d).resolve() for d in argv[2:]]
 
     try:
@@ -60,33 +59,67 @@ def build_backend(
     mode = config["mode"]
 
     backend_stem = "frida-compiler-backend"
-    if mode == "c-shared":
+    if mode != "c-archive":
         backend_stem += "-raw"
 
-    backend_a = priv_dir / f"{backend_stem}.a"
-    backend_shlib = priv_dir / (f"{backend_stem}" + config["shlib_suffix"])
+    if mode == "c-archive":
+        backend_binary = priv_dir / f"{backend_stem}.a"
+    elif mode == "c-shared":
+        backend_binary = priv_dir / (f"{backend_stem}" + config["shlib_suffix"])
+    else:
+        backend_binary = priv_dir / (f"{backend_stem}" + config["exe_suffix"])
     backend_h = priv_dir / f"{backend_stem}.h"
 
     extra_go_args = config["extra_go_args"].copy()
 
     if mode == "c-shared":
-        version_script = priv_dir / "backend.version"
-        extra_go_args.append(f"-ldflags=-linkmode=external -extldflags=-Wl,--version-script={version_script}")
+        if config["os_family"] == "darwin":
+            symbols_list = priv_dir / "backend.symbols"
+            linker_args = [f"-exported_symbols_list,{symbols_list}"]
+            if config["os"] == "macos":
+                linker_args.append("-framework,CoreServices")
+            extra_go_args.append(f"-ldflags=-linkmode=external -extldflags=-Wl,{','.join(linker_args)}")
+        elif config["os_family"] != "windows":
+            version_script = priv_dir / "backend.version"
+            extra_go_args.append(f"-ldflags=-linkmode=external -extldflags=-Wl,--version-script={version_script}")
 
     run(
         go,
         "build",
         f"-buildmode={mode}",
         "-o",
-        backend_a.name if mode == "c-archive" else backend_shlib.name,
+        backend_binary.name,
         "-buildvcs=false",
         *extra_go_args,
-        *go_sources,
+        ".",
     )
 
     if mode == "c-archive":
-        symbols_to_scramble = detect_conflictful_symbols_in_archive(backend_a, config["nm"])
-        scramble_symbols_in_archive(backend_a, symbols_to_scramble, config["ranlib"])
+        symbol_dest = priv_dir / "symbol-replacer"
+        symbol_dest.mkdir(parents=True, exist_ok=True)
+
+        src_dir = base_dir / "symbol-replacer"
+        for name in ("main.go", "trie.go", "stringtables.go", "go.mod"):
+            shutil.copy(src_dir / name, symbol_dest)
+
+        env_copy = config["env"].copy()
+        env_copy.pop("GOOS", None)
+        env_copy.pop("GOARCH", None)
+
+        symbol_replacer_name = "frida-symbol-replacer"
+
+        subprocess.run(
+            [go, "build", "-buildvcs=false", "-o", symbol_replacer_name, "."],
+            cwd=symbol_dest,
+            env=env_copy,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            check=True,
+        )
+
+        run(priv_dir / "symbol-replacer" / symbol_replacer_name,
+            backend_binary.name, *config["nm"], *config["ranlib"], config["env"]["CC"])
 
         if (mingw := config.get("mingw")) is not None and (abi := config["abi"]) in {
             "x86",
@@ -120,60 +153,16 @@ def build_backend(
 
             extra_objects = []
             if abi == "x86_64":
-                run(*ar, "x", backend_a.name, "go.o")
+                run(*ar, "x", backend_binary.name, "go.o")
                 sort_pdata_in_object(Path(priv_dir) / "go.o")
                 extra_objects.append("go.o")
 
-            run(*ar, "rs", backend_a.name, *libgcc_objects, *gwex_objects, *extra_objects)
+            run(*ar, "rs", backend_binary.name, *libgcc_objects, *gwex_objects, *extra_objects)
 
-        shutil.copy(priv_dir / backend_a.name, output_dir / backend_a.name)
-    else:
-        shutil.copy(priv_dir / backend_shlib.name, output_dir / backend_shlib.name)
+    shutil.copy(priv_dir / backend_binary.name, output_dir / backend_binary.name)
 
-    shutil.copy(priv_dir / backend_h.name, output_dir / backend_h.name)
-
-
-def detect_conflictful_symbols_in_archive(
-    archive: Path, nm_cmd_array: List[str]
-) -> List[str]:
-    result = []
-    for line in subprocess.run(
-        [*nm_cmd_array, str(archive)], capture_output=True, encoding="utf-8", check=True
-    ).stdout.splitlines():
-        tokens = line.lstrip().split(" ")
-        if len(tokens) >= 3 and tokens[1] in {"S", "T"}:
-            symbol = tokens[2]
-            if all(sub not in symbol for sub in ("/", ".", ":", "frida")):
-                result.append(symbol)
-    return result
-
-
-def scramble_symbols_in_archive(
-    archive: Path, symbols: List[str], ranlib_cmd_array: List[str]
-):
-    data = archive.read_bytes()
-
-    for old_sym in symbols:
-        new_sym = roll_first_alpha(old_sym)
-        data = data.replace(old_sym.encode("ascii"), new_sym.encode("ascii"))
-
-    archive.write_bytes(data)
-
-    subprocess.run([*ranlib_cmd_array, str(archive)], check=True)
-
-
-def roll_first_alpha(s: str) -> str:
-    chars = list(s)
-    for i, c in enumerate(chars):
-        if c.isalpha():
-            if c == "z":
-                chars[i] = "a"
-            elif c == "Z":
-                chars[i] = "A"
-            else:
-                chars[i] = chr(ord(c) + 1)
-            break
-    return "".join(chars)
+    if mode in {"c-archive", "c-shared"}:
+        shutil.copy(priv_dir / backend_h.name, output_dir / backend_h.name)
 
 
 # Work around the Go toolchain's almost-MSVC-compatible object files

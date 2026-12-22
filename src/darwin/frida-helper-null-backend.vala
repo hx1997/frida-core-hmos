@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class DarwinHelperBackend : Object, DarwinHelper {
 		public signal void idle ();
@@ -23,7 +25,7 @@ namespace Frida {
 		public async void preload (Cancellable? cancellable) throws Error, IOError {
 		}
 
-		public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+		public async void enable_spawn_gating (SpawnGatingScope scope, Cancellable? cancellable) throws Error, IOError {
 			throw_not_supported ();
 		}
 
@@ -35,7 +37,8 @@ namespace Frida {
 			throw_not_supported ();
 		}
 
-		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
+		public async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+				UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError {
 			throw_not_supported ();
 		}
 
@@ -72,6 +75,10 @@ namespace Frida {
 		}
 
 		public async void kill_application (string identifier, Cancellable? cancellable) throws Error, IOError {
+			throw_not_supported ();
+		}
+
+		public async uint lookup_pid (string identifier, Cancellable? cancellable) throws Error, IOError {
 			throw_not_supported ();
 		}
 

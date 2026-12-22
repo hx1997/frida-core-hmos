@@ -1,101 +1,16 @@
 package main
 
-/*
-#include <stdint.h>
-
-typedef enum {
-  FRIDA_OUTPUT_UNESCAPED,
-  FRIDA_OUTPUT_HEX_BYTES,
-  FRIDA_OUTPUT_C_STRING,
-} FridaOutputFormat;
-
-typedef enum {
-  FRIDA_BUNDLE_ESM,
-  FRIDA_BUNDLE_IIFE,
-} FridaBundleFormat;
-
-typedef void (* FridaBuildCompleteFunc) (char * bundle, char * error_message, void * user_data);
-typedef void (* FridaWatchReadyFunc) (uintptr_t session_handle, char * error_message, void * user_data);
-typedef void (* FridaStartingFunc) (void * user_data);
-typedef void (* FridaFinishedFunc) (void * user_data);
-typedef void (* FridaOutputFunc) (char * bundle, void * user_data);
-typedef void (* FridaDiagnosticFunc) (char * category, int code, char * path, int line, int character, char * text,
-    void * user_data);
-typedef void (* FridaDestroyFunc) (void * user_data);
-
-static inline void
-invoke_build_complete_func (FridaBuildCompleteFunc fn,
-                            char * bundle,
-                            char * error_message,
-                            void * user_data)
-{
-  fn (bundle, error_message, user_data);
-}
-
-static inline void
-invoke_watch_ready_func (FridaWatchReadyFunc fn,
-                         uintptr_t session_handle,
-                         char * error_message,
-                         void * user_data)
-{
-  fn (session_handle, error_message, user_data);
-}
-
-static inline void
-invoke_starting_func (FridaStartingFunc fn,
-                      void * user_data)
-{
-  fn (user_data);
-}
-
-static inline void
-invoke_finished_func (FridaFinishedFunc fn,
-                      void * user_data)
-{
-  fn (user_data);
-}
-
-static inline void
-invoke_output_func (FridaOutputFunc fn,
-                    char * bundle,
-                    void * user_data)
-{
-  fn (bundle, user_data);
-}
-
-static inline void
-invoke_diagnostic_func (FridaDiagnosticFunc fn,
-                        char * category,
-                        int code,
-                        char * path,
-                        int line,
-                        int character,
-                        char * text,
-                        void * user_data)
-{
-  fn (category, code, path, line, character, text, user_data);
-}
-
-static inline void
-invoke_destroy_func (FridaDestroyFunc fn,
-                     void * user_data)
-{
-  fn (user_data);
-}
-*/
-import "C"
-
 import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"runtime/cgo"
 	"strings"
 	"sync"
-	"unsafe"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
-	tsscanner "github.com/frida/typescript-go/pkg/scanner"
+	"github.com/frida/TypeScript/tsc/pkg/ast"
+	"github.com/frida/TypeScript/tsc/pkg/locale"
+	tsscanner "github.com/frida/TypeScript/tsc/pkg/scanner"
 )
 
 type BuildOptions struct {
@@ -106,22 +21,9 @@ type BuildOptions struct {
 	DisableTypeCheck bool
 	SourceMap        bool
 	Compress         bool
+	Platform         esbuild.Platform
+	Externals        []string
 }
-
-type OutputFormat C.FridaOutputFormat
-
-const (
-	OutputFormatUnescaped OutputFormat = OutputFormat(C.FRIDA_OUTPUT_UNESCAPED)
-	OutputFormatHexBytes  OutputFormat = OutputFormat(C.FRIDA_OUTPUT_HEX_BYTES)
-	OutputFormatCString   OutputFormat = OutputFormat(C.FRIDA_OUTPUT_C_STRING)
-)
-
-type BundleFormat C.FridaBundleFormat
-
-const (
-	BundleFormatESM  BundleFormat = BundleFormat(C.FRIDA_BUNDLE_ESM)
-	BundleFormatIIFE BundleFormat = BundleFormat(C.FRIDA_BUNDLE_IIFE)
-)
 
 type Diagnostic struct {
 	category        string
@@ -143,120 +45,6 @@ type BuildStartCallback func()
 type BuildEndCallback func()
 type BuildOutputCallback func(bundle string)
 type BuildDiagnosticCallback func(d Diagnostic)
-
-//export _frida_compiler_backend_build
-func _frida_compiler_backend_build(cProjectRoot, cEntrypoint *C.char, outputFormat C.FridaOutputFormat, bundleFormat C.FridaBundleFormat,
-	disableTypeCheck, sourceMap, compress uintptr,
-	onCompleteFn C.FridaBuildCompleteFunc, onCompleteData unsafe.Pointer, onCompleteDataDestroy C.FridaDestroyFunc,
-	onDiagnosticFn C.FridaDiagnosticFunc, onDiagnosticData unsafe.Pointer) {
-	options := BuildOptions{
-		ProjectRoot:      C.GoString(cProjectRoot),
-		Entrypoint:       C.GoString(cEntrypoint),
-		OutputFormat:     OutputFormat(outputFormat),
-		BundleFormat:     BundleFormat(bundleFormat),
-		DisableTypeCheck: disableTypeCheck != 0,
-		SourceMap:        sourceMap != 0,
-		Compress:         compress != 0,
-	}
-	onComplete := NewCDelegate(onCompleteFn, onCompleteData, onCompleteDataDestroy)
-	onDiagnostic := NewCDelegate(onDiagnosticFn, onDiagnosticData, nil)
-
-	go func() {
-		defer onComplete.Dispose()
-		defer onDiagnostic.Dispose()
-
-		onDiagnostic := makeCBuildDiagnosticCallback(onDiagnostic)
-
-		bundle, err := build(options, onDiagnostic)
-
-		var cBundle, cErrorMessage *C.char
-		if err == nil {
-			cBundle = C.CString(bundle)
-		} else {
-			cErrorMessage = C.CString(err.Error())
-		}
-		C.invoke_build_complete_func(onComplete.Func, cBundle, cErrorMessage, onComplete.Data)
-	}()
-}
-
-//export _frida_compiler_backend_watch
-func _frida_compiler_backend_watch(cProjectRoot, cEntrypoint *C.char, outputFormat C.FridaOutputFormat, bundleFormat C.FridaBundleFormat,
-	disableTypeCheck, sourceMap, compress uintptr,
-	onReadyFn C.FridaWatchReadyFunc, onReadyData unsafe.Pointer, onReadyDataDestroy C.FridaDestroyFunc,
-	onStartingFn C.FridaStartingFunc, onStartingData unsafe.Pointer,
-	onFinishedFn C.FridaFinishedFunc, onFinishedData unsafe.Pointer,
-	onOutputFn C.FridaOutputFunc, onOutputData unsafe.Pointer,
-	onDiagnosticFn C.FridaDiagnosticFunc, onDiagnosticData unsafe.Pointer) {
-	options := BuildOptions{
-		ProjectRoot:      C.GoString(cProjectRoot),
-		Entrypoint:       C.GoString(cEntrypoint),
-		OutputFormat:     OutputFormat(outputFormat),
-		BundleFormat:     BundleFormat(bundleFormat),
-		DisableTypeCheck: disableTypeCheck != 0,
-		SourceMap:        sourceMap != 0,
-		Compress:         compress != 0,
-	}
-	onReady := NewCDelegate(onReadyFn, onReadyData, onReadyDataDestroy)
-	onStarting := NewCDelegate(onStartingFn, onStartingData, nil)
-	onFinished := NewCDelegate(onFinishedFn, onFinishedData, nil)
-	onOutput := NewCDelegate(onOutputFn, onOutputData, nil)
-	onDiagnostic := NewCDelegate(onDiagnosticFn, onDiagnosticData, nil)
-
-	go func() {
-		defer onReady.Dispose()
-
-		onDispose := func() {
-			onStarting.Dispose()
-			onFinished.Dispose()
-			onOutput.Dispose()
-			onDiagnostic.Dispose()
-		}
-
-		callbacks := BuildEventCallbacks{
-			OnStart: func() {
-				C.invoke_starting_func(onStarting.Func, onStarting.Data)
-			},
-			OnEnd: func() {
-				C.invoke_starting_func(onFinished.Func, onFinished.Data)
-			},
-			OnOutput: func(bundle string) {
-				C.invoke_output_func(onOutput.Func, C.CString(bundle), onOutput.Data)
-			},
-			OnDiagnostic: makeCBuildDiagnosticCallback(onDiagnostic),
-		}
-
-		session, err := NewWatchSession(options, onDispose, callbacks)
-
-		var cSession C.uintptr_t
-		var cErrorMessage *C.char
-		if err == nil {
-			cSession = C.uintptr_t(cgo.NewHandle(session))
-		} else {
-			cErrorMessage = C.CString(err.Error())
-		}
-		C.invoke_watch_ready_func(onReady.Func, cSession, cErrorMessage, onReady.Data)
-	}()
-}
-
-//export _frida_compiler_backend_watch_session_dispose
-func _frida_compiler_backend_watch_session_dispose(h uintptr) {
-	handle := cgo.Handle(h)
-	session := handle.Value().(*WatchSession)
-	session.Dispose()
-	handle.Delete()
-}
-
-func makeCBuildDiagnosticCallback(onDiagnostic *CDelegate[C.FridaDiagnosticFunc]) BuildDiagnosticCallback {
-	return func(d Diagnostic) {
-		var cPath *C.char
-		if d.path != "" {
-			cPath = C.CString(d.path)
-		}
-
-		C.invoke_diagnostic_func(onDiagnostic.Func, C.CString(d.category), C.int(d.code), cPath, C.int(d.line),
-			C.int(d.character), C.CString(d.text), onDiagnostic.Data)
-	}
-}
 
 func build(options BuildOptions, onDiagnostic BuildDiagnosticCallback) (bundle string, err error) {
 	callbacks := BuildEventCallbacks{
@@ -281,17 +69,30 @@ func build(options BuildOptions, onDiagnostic BuildDiagnosticCallback) (bundle s
 }
 
 type WatchSession struct {
-	mu        sync.Mutex
-	options   BuildOptions
-	callbacks BuildEventCallbacks
-	ctx       esbuild.BuildContext
-	onDispose SessionDisposeHandler
+	mu            sync.Mutex
+	createContext ContextFactory
+	callbacks     BuildEventCallbacks
+	ctx           *buildContext
+	onDispose     SessionDisposeHandler
+	closed        bool
 }
+
+type ContextFactory func(callbacks BuildEventCallbacks) (*buildContext, error)
 
 type SessionDisposeHandler func()
 
-func NewWatchSession(opts BuildOptions, onDispose SessionDisposeHandler, callbacks BuildEventCallbacks) (session *WatchSession, err error) {
-	cbs := BuildEventCallbacks{
+func NewWatchSession(opts BuildOptions, onDispose SessionDisposeHandler, callbacks BuildEventCallbacks) (*WatchSession, error) {
+	return newWatchSession(func(cbs BuildEventCallbacks) (*buildContext, error) {
+		return makeContext(opts, cbs)
+	}, onDispose, callbacks)
+}
+
+func newWatchSession(createContext ContextFactory, onDispose SessionDisposeHandler, callbacks BuildEventCallbacks) (*WatchSession, error) {
+	session := &WatchSession{
+		createContext: createContext,
+		onDispose:     onDispose,
+	}
+	session.callbacks = BuildEventCallbacks{
 		OnStart:      callbacks.OnStart,
 		OnEnd:        callbacks.OnEnd,
 		OnOutput:     callbacks.OnOutput,
@@ -304,25 +105,35 @@ func NewWatchSession(opts BuildOptions, onDispose SessionDisposeHandler, callbac
 		},
 	}
 
-	ctx, err := makeContext(opts, cbs)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	ctx, err := createContext(session.callbacks)
 	if err != nil {
-		return
+		session.dispose()
+		return nil, err
 	}
+	session.ctx = ctx
 
-	ctx.Watch(esbuild.WatchOptions{})
-
-	session = &WatchSession{
-		options:   opts,
-		callbacks: cbs,
-		ctx:       ctx,
-		onDispose: onDispose,
+	if err := ctx.Watch(esbuild.WatchOptions{}); err != nil {
+		session.dispose()
+		return nil, err
 	}
-	return
+	return session, nil
 }
 
 func (s *WatchSession) Dispose() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.dispose()
+}
+
+func (s *WatchSession) dispose() {
+	if s.closed {
+		return
+	}
+	s.closed = true
 
 	if s.ctx != nil {
 		s.ctx.Dispose()
@@ -333,55 +144,49 @@ func (s *WatchSession) Dispose() {
 }
 
 func (s *WatchSession) onConfigChange() {
-	go func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		if s.ctx != nil {
-			s.ctx.Dispose()
-			s.ctx = nil
-		}
-
-		ctx, err := makeContext(s.options, s.callbacks)
-		if err != nil {
-			return
-		}
-		s.ctx = ctx
-
-		ctx.Watch(esbuild.WatchOptions{})
-	}()
+	go s.rebuild()
 }
 
-func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbuild.BuildContext, err error) {
+func (s *WatchSession) rebuild() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return
+	}
+
+	if s.ctx != nil {
+		s.ctx.Dispose()
+		s.ctx = nil
+	}
+
+	ctx, err := s.createContext(s.callbacks)
+	if err != nil {
+		return
+	}
+	s.ctx = ctx
+
+	ctx.Watch(esbuild.WatchOptions{})
+}
+
+func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx *buildContext, err error) {
 	var e error
 
 	var projectRoot string
-	if projectRoot, e = filepath.EvalSymlinks(options.ProjectRoot); e != nil {
-		err = fmt.Errorf("Failed to resolve project root: %w", e)
+	if projectRoot, e = resolveProjectRoot(options.ProjectRoot); e != nil {
+		err = e
 		return
 	}
 
 	var entrypoint string
-	if filepath.IsAbs(options.Entrypoint) {
-		entrypoint = options.Entrypoint
-	} else {
-		entrypoint = filepath.Join(projectRoot, options.Entrypoint)
-	}
-	if entrypoint, e = filepath.EvalSymlinks(entrypoint); e != nil {
-		err = fmt.Errorf("Failed to resolve entrypoint: %w", e)
-		return
-	}
-	rel, e := filepath.Rel(projectRoot, entrypoint)
-	if e != nil {
-		err = fmt.Errorf("Could not compute entrypoint path relative to project root: %w", e)
-		return
-	}
-	if strings.HasPrefix(rel, "..") {
-		err = fmt.Errorf("Entrypoint must be inside the project root")
+	if entrypoint, e = resolveEntrypoint(projectRoot, options.Entrypoint); e != nil {
+		err = e
 		return
 	}
 
 	isTS := strings.HasSuffix(entrypoint, ".ts")
+
+	patternCompiler := NewPatternCompiler()
 
 	var tsconfigCache *TSConfigCache
 	var tsconfigText string
@@ -390,7 +195,7 @@ func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbui
 	if isTS {
 		tsconfigCache = NewTSConfigCache(projectRoot, options.SourceMap, callbacks.OnConfigChange)
 
-		tsCompiler = NewTSCompiler(projectRoot, entrypoint, tsconfigCache.GetCompilerOptions)
+		tsCompiler = NewTSCompiler(projectRoot, entrypoint, patternCompiler, tsconfigCache.GetCompilerOptions)
 
 		_, tsconfigText, err = tsconfigCache.GetCompilerOptions(tsCompiler)
 		if err != nil {
@@ -429,10 +234,10 @@ func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbui
 	}
 
 	if isTS && !options.DisableTypeCheck {
-		plugins = append(plugins, makeTypeScriptPlugin(tsCompiler))
+		plugins = append(plugins, makeTypeScriptPlugin(tsCompiler, patternCompiler))
 	}
 
-	plugins = append(plugins, makeFridaShimsPlugin())
+	plugins = append(plugins, makePatternPlugin(patternCompiler), makeFridaShimsPlugin())
 
 	buildOpts := esbuild.BuildOptions{
 		Sourcemap:         sourcemapOption,
@@ -445,12 +250,16 @@ func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbui
 		Bundle:            true,
 		Outdir:            projectRoot,
 		AbsWorkingDir:     projectRoot,
-		Platform:          esbuild.PlatformNode,
+		Platform:          options.Platform,
 		Format:            format,
 		Inject:            []string{"frida-builtins:///node-globals.js"},
-		EntryPoints:       []string{entrypoint},
-		Write:             false,
-		Plugins:           plugins,
+		External:          options.Externals,
+		EntryPointsAdvanced: []esbuild.EntryPoint{{
+			InputPath:  entrypoint,
+			OutputPath: strings.TrimSuffix(changeToJS(filepath.Base(entrypoint)), ".js"),
+		}},
+		Write:   false,
+		Plugins: plugins,
 	}
 
 	if isTS {
@@ -458,7 +267,7 @@ func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbui
 	}
 
 	if buildCtx, ctxErr := esbuild.Context(buildOpts); ctxErr == nil {
-		ctx = buildCtx
+		ctx = &buildContext{buildCtx, tsCompiler}
 	} else {
 		for _, e := range ctxErr.Errors {
 			emitDiagnostic("error", e, callbacks.OnDiagnostic)
@@ -466,6 +275,18 @@ func makeContext(options BuildOptions, callbacks BuildEventCallbacks) (ctx esbui
 		err = fmt.Errorf("Failed to create ESBuild context")
 	}
 	return
+}
+
+type buildContext struct {
+	esbuild.BuildContext
+	compiler *TSCompiler
+}
+
+func (c *buildContext) Dispose() {
+	c.BuildContext.Dispose()
+	if c.compiler != nil {
+		c.compiler.Dispose()
+	}
 }
 
 func emitDiagnostic(category string, message esbuild.Message, onDiagnostic BuildDiagnosticCallback) {
@@ -496,6 +317,36 @@ func changeToJS(p string) string {
 	return base + ".js"
 }
 
+func resolveProjectRoot(path string) (string, error) {
+	root, err := filepath.Abs(path)
+	if err == nil {
+		root, err = filepath.EvalSymlinks(root)
+	}
+	if err != nil {
+		return "", fmt.Errorf("Failed to resolve project root: %w", err)
+	}
+	return root, nil
+}
+
+func resolveEntrypoint(projectRoot string, path string) (string, error) {
+	entrypoint := path
+	if !filepath.IsAbs(entrypoint) {
+		entrypoint = filepath.Join(projectRoot, entrypoint)
+	}
+	entrypoint, err := filepath.EvalSymlinks(entrypoint)
+	if err != nil {
+		return "", fmt.Errorf("Failed to resolve entrypoint: %w", err)
+	}
+	rel, err := filepath.Rel(projectRoot, entrypoint)
+	if err != nil {
+		return "", fmt.Errorf("Could not compute entrypoint path relative to project root: %w", err)
+	}
+	if strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("Entrypoint must be inside the project root")
+	}
+	return entrypoint, nil
+}
+
 func makeBuildObserverPlugin(projectRoot, entrypoint string, options BuildOptions, callbacks BuildEventCallbacks) esbuild.Plugin {
 	return esbuild.Plugin{
 		Name: "frida-build-observer",
@@ -511,7 +362,13 @@ func makeBuildObserverPlugin(projectRoot, entrypoint string, options BuildOption
 				if len(result.Errors) == 0 {
 					var output string
 					if options.BundleFormat == BundleFormatESM {
-						output = makeESMBundle(result.OutputFiles, projectRoot, entrypoint)
+						bundle, err := makeESMBundle(result.OutputFiles, projectRoot, entrypoint)
+						if err != nil {
+							failure := esbuild.Message{Text: err.Error()}
+							emitDiagnostic("error", failure, callbacks.OnDiagnostic)
+							return esbuild.OnEndResult{Errors: []esbuild.Message{failure}}, nil
+						}
+						output = bundle
 					} else {
 						output = string(result.OutputFiles[0].Contents)
 					}
@@ -543,11 +400,11 @@ func makeBuildObserverPlugin(projectRoot, entrypoint string, options BuildOption
 	}
 }
 
-func makeESMBundle(files []esbuild.OutputFile, projectRoot, entrypoint string) string {
+func makeESMBundle(files []esbuild.OutputFile, projectRoot, entrypoint string) (string, error) {
 	entrypointJS, entrypointMap := outputForEntrypoint(projectRoot, entrypoint)
 	relEntryp, err := filepath.Rel(projectRoot, entrypoint)
 	if err != nil {
-		panic(fmt.Sprintf("Cannot compute entrypoint relative path: %v", err))
+		return "", fmt.Errorf("Cannot compute entrypoint relative path: %v", err)
 	}
 	entrySubDir := filepath.Dir(relEntryp)
 
@@ -562,7 +419,7 @@ func makeESMBundle(files []esbuild.OutputFile, projectRoot, entrypoint string) s
 		}
 	}
 	if entryIndexJS < 0 {
-		panic(fmt.Sprintf("Entrypoint JS %q not found in files", entrypointJS))
+		return "", fmt.Errorf("Entrypoint JS %q not found in files", entrypointJS)
 	}
 
 	orderedFiles := make([]esbuild.OutputFile, 0, len(files))
@@ -596,7 +453,7 @@ func makeESMBundle(files []esbuild.OutputFile, projectRoot, entrypoint string) s
 		}
 	}
 
-	return sb.String()
+	return sb.String(), nil
 }
 
 func outputForEntrypoint(projectRoot, entrypoint string) (jsOut, mapOut string) {
@@ -726,7 +583,7 @@ func encodeStringToCString(s string) string {
 	return bldr.String()
 }
 
-func makeTypeScriptPlugin(compiler *TSCompiler) esbuild.Plugin {
+func makeTypeScriptPlugin(compiler *TSCompiler, patternCompiler *PatternCompiler) esbuild.Plugin {
 	return esbuild.Plugin{
 		Name: "frida-custom-ts",
 		Setup: func(build esbuild.PluginBuild) {
@@ -753,20 +610,13 @@ func makeTypeScriptPlugin(compiler *TSCompiler) esbuild.Plugin {
 				}
 
 				var esbuildMessages []esbuild.Message
+				if len(tsDiagnostics) > 0 {
+					esbuildMessages = patternCompiler.UnreportedFailureMessages()
+				}
 				for _, d := range tsDiagnostics {
-					f := d.File()
-					pos := d.Pos()
-					line, column := tsscanner.GetLineAndCharacterOfPosition(f, pos)
-
 					esbuildMessages = append(esbuildMessages, esbuild.Message{
-						Text: d.Message(),
-						Location: &esbuild.Location{
-							File:     f.FileName(),
-							Line:     line,
-							Column:   column,
-							Length:   d.Len(),
-							LineText: f.Text()[pos:d.End()],
-						},
+						Text:     d.Localize(locale.Default),
+						Location: diagnosticLocation(d),
 						Notes: []esbuild.Note{
 							{Text: d.Category().Name()},
 							{Text: fmt.Sprintf("%d", d.Code())},
@@ -793,24 +643,20 @@ func makeTypeScriptPlugin(compiler *TSCompiler) esbuild.Plugin {
 	}
 }
 
-type CDelegate[F any] struct {
-	Func        F
-	null        F
-	Data        unsafe.Pointer
-	dataDestroy C.FridaDestroyFunc
-}
-
-func NewCDelegate[F any](function F, data unsafe.Pointer, dataDestroy C.FridaDestroyFunc) *CDelegate[F] {
-	return &CDelegate[F]{Func: function, Data: data, dataDestroy: dataDestroy}
-}
-
-func (d *CDelegate[F]) Dispose() {
-	if d.dataDestroy != nil {
-		C.invoke_destroy_func(d.dataDestroy, d.Data)
+func diagnosticLocation(d *ast.Diagnostic) *esbuild.Location {
+	f := d.File()
+	if f == nil {
+		return nil
 	}
-	d.Func = d.null
-	d.Data = nil
-	d.dataDestroy = nil
-}
 
-func main() {}
+	pos := d.Pos()
+	line, column := tsscanner.GetECMALineAndUTF16CharacterOfPosition(f, pos)
+
+	return &esbuild.Location{
+		File:     f.FileName(),
+		Line:     line,
+		Column:   int(column),
+		Length:   d.Len(),
+		LineText: f.Text()[pos:d.End()],
+	}
+}

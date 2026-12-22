@@ -1,17 +1,80 @@
 namespace Frida {
+	/**
+	 * Hosts a Frida portal: a rendezvous point where instrumented processes
+	 * (nodes) and controllers meet, letting controllers reach nodes without a
+	 * direct connection to them.
+	 */
 	public sealed class PortalService : Object {
+		/**
+		 * Emitted when a node connects to the cluster endpoint.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param remote_address the node's network address
+		 */
 		public signal void node_connected (uint connection_id, SocketAddress remote_address);
+		/**
+		 * Emitted when a node joins the portal, identifying its application.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param application the node's application
+		 */
 		public signal void node_joined (uint connection_id, Application application);
+		/**
+		 * Emitted when a node leaves the portal.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param application the node's application
+		 */
 		public signal void node_left (uint connection_id, Application application);
+		/**
+		 * Emitted when a node disconnects from the cluster endpoint.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param remote_address the node's network address
+		 */
 		public signal void node_disconnected (uint connection_id, SocketAddress remote_address);
 
+		/**
+		 * Emitted when a controller connects to the control endpoint.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param remote_address the controller's network address
+		 */
 		public signal void controller_connected (uint connection_id, SocketAddress remote_address);
+		/**
+		 * Emitted when a controller disconnects from the control endpoint.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param remote_address the controller's network address
+		 */
 		public signal void controller_disconnected (uint connection_id, SocketAddress remote_address);
 
+		/**
+		 * Emitted when a connection successfully authenticates.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param session_info JSON describing the authenticated session
+		 */
 		public signal void authenticated (uint connection_id, string session_info);
+		/**
+		 * Emitted when a controller subscribes to portal messages.
+		 *
+		 * @param connection_id the connection's ID
+		 */
 		public signal void subscribe (uint connection_id);
+		/**
+		 * Emitted when a message is received from a connection.
+		 *
+		 * @param connection_id the connection's ID
+		 * @param json the message as a JSON string
+		 * @param data binary data accompanying the message, if any
+		 */
 		public signal void message (uint connection_id, string json, Bytes? data);
 
+		/**
+		 * A device representing the portal itself, for interacting with the
+		 * connected nodes.
+		 */
 		public Device device {
 			get {
 				return _device;
@@ -19,11 +82,17 @@ namespace Frida {
 		}
 		private Device _device;
 
+		/**
+		 * The endpoint that nodes connect to.
+		 */
 		public EndpointParameters cluster_params {
 			get;
 			construct;
 		}
 
+		/**
+		 * The endpoint that controllers connect to, if any.
+		 */
 		public EndpointParameters? control_params {
 			get;
 			construct;
@@ -31,8 +100,8 @@ namespace Frida {
 
 		private State state = STOPPED;
 
-		private WebService cluster_service;
-		private WebService? control_service;
+		private Gee.List<WebService> cluster_services = new Gee.ArrayList<WebService> ();
+		private Gee.List<WebService> control_services = new Gee.ArrayList<WebService> ();
 
 		private Gee.Map<uint, ConnectionEntry> connections = new Gee.HashMap<uint, ConnectionEntry> ();
 		private Gee.MultiMap<string, ConnectionEntry> tags = new Gee.HashMultiMap<string, ConnectionEntry> ();
@@ -56,6 +125,13 @@ namespace Frida {
 			STARTED
 		}
 
+		/**
+		 * Creates a portal service.
+		 *
+		 * @param cluster_params the endpoint that nodes connect to
+		 * @param control_params the endpoint that controllers connect to, or
+		 *   null to disable the control endpoint
+		 */
 		public PortalService (EndpointParameters cluster_params, EndpointParameters? control_params = null) {
 			Object (cluster_params: cluster_params, control_params: control_params);
 		}
@@ -63,13 +139,9 @@ namespace Frida {
 		construct {
 			_device = new Device (null, new PortalHostSessionProvider (this));
 
-			cluster_service = new WebService (cluster_params, CLUSTER);
-			cluster_service.incoming.connect (on_incoming_cluster_connection);
-
-			if (control_params != null) {
-				control_service = new WebService (control_params, CONTROL);
-				control_service.incoming.connect (on_incoming_control_connection);
-			}
+			cluster_services.add (make_cluster_service (cluster_params));
+			if (control_params != null)
+				control_services.add (make_control_service (control_params));
 		}
 
 		public override void dispose () {
@@ -90,6 +162,43 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Adds another endpoint for nodes to connect to.
+		 *
+		 * @param endpoint_params the endpoint to add
+		 */
+		public void add_cluster_endpoint (EndpointParameters endpoint_params) throws Error {
+			if (state != STOPPED)
+				throw new Error.INVALID_OPERATION ("Cannot add endpoint after service has started");
+			cluster_services.add (make_cluster_service (endpoint_params));
+		}
+
+		/**
+		 * Adds another endpoint for controllers to connect to.
+		 *
+		 * @param endpoint_params the endpoint to add
+		 */
+		public void add_control_endpoint (EndpointParameters endpoint_params) throws Error {
+			if (state != STOPPED)
+				throw new Error.INVALID_OPERATION ("Cannot add endpoint after service has started");
+			control_services.add (make_control_service (endpoint_params));
+		}
+
+		private WebService make_cluster_service (EndpointParameters endpoint_params) {
+			var service = new WebService (endpoint_params, CLUSTER);
+			service.incoming.connect (on_incoming_cluster_connection);
+			return service;
+		}
+
+		private WebService make_control_service (EndpointParameters endpoint_params) {
+			var service = new WebService (endpoint_params, CONTROL);
+			service.incoming.connect (on_incoming_control_connection);
+			return service;
+		}
+
+		/**
+		 * Starts the portal, binding its endpoints and accepting connections.
+		 */
 		public async void start (Cancellable? cancellable = null) throws Error, IOError {
 			if (state != STOPPED)
 				throw new Error.INVALID_OPERATION ("Invalid operation");
@@ -98,10 +207,11 @@ namespace Frida {
 			io_cancellable = new Cancellable ();
 
 			try {
-				yield cluster_service.start (cancellable);
+				foreach (var service in cluster_services)
+					yield service.start (cancellable);
 
-				if (control_service != null)
-					yield control_service.start (cancellable);
+				foreach (var service in control_services)
+					yield service.start (cancellable);
 
 				state = STARTED;
 			} catch (GLib.Error e) {
@@ -122,14 +232,18 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Stops the portal, disconnecting everyone and releasing its endpoints.
+		 */
 		public async void stop (Cancellable? cancellable = null) throws Error, IOError {
 			if (state != STARTED)
 				throw new Error.INVALID_OPERATION ("Invalid operation");
 
-			if (control_service != null)
-				control_service.stop ();
+			foreach (var service in control_services)
+				service.stop ();
 
-			cluster_service.stop ();
+			foreach (var service in cluster_services)
+				service.stop ();
 
 			if (io_cancellable != null)
 				io_cancellable.cancel ();
@@ -151,6 +265,11 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Disconnects a connection from the portal.
+		 *
+		 * @param connection_id the connection to disconnect
+		 */
 		public void kick (uint connection_id) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -172,6 +291,13 @@ namespace Frida {
 			entry.connection.close.begin (io_cancellable);
 		}
 
+		/**
+		 * Posts a message to a single connection.
+		 *
+		 * @param connection_id the connection to send to
+		 * @param json the message as a JSON string
+		 * @param data binary data to accompany the message, if any
+		 */
 		public void post (uint connection_id, string json, Bytes? data = null) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -192,6 +318,13 @@ namespace Frida {
 				entry.post (json, data);
 		}
 
+		/**
+		 * Posts a message to every connection bearing the given tag.
+		 *
+		 * @param tag the tag identifying the recipients
+		 * @param json the message as a JSON string
+		 * @param data binary data to accompany the message, if any
+		 */
 		public void narrowcast (string tag, string json, Bytes? data = null) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -211,6 +344,12 @@ namespace Frida {
 				entry.post (json, data);
 		}
 
+		/**
+		 * Posts a message to every connection.
+		 *
+		 * @param json the message as a JSON string
+		 * @param data binary data to accompany the message, if any
+		 */
 		public void broadcast (string json, Bytes? data = null) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -242,6 +381,12 @@ namespace Frida {
 			}
 		}
 
+		/**
+		 * Gets the tags currently applied to a connection.
+		 *
+		 * @param connection_id the connection to inspect
+		 * @return the connection's tags, or null if it has none
+		 */
 		public string[]? enumerate_tags (uint connection_id) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -289,6 +434,13 @@ namespace Frida {
 			return strv;
 		}
 
+		/**
+		 * Applies a tag to a connection, so it can be reached with
+		 * {@link PortalService.narrowcast}.
+		 *
+		 * @param connection_id the connection to tag
+		 * @param tag the tag to apply
+		 */
 		public void tag (uint connection_id, string tag) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -315,6 +467,12 @@ namespace Frida {
 			entry.tags.add (tag);
 		}
 
+		/**
+		 * Removes a tag from a connection.
+		 *
+		 * @param connection_id the connection to untag
+		 * @param tag the tag to remove
+		 */
 		public void untag (uint connection_id, string tag) {
 			MainContext context = get_main_context ();
 			if (context.is_owner ()) {
@@ -451,10 +609,21 @@ namespace Frida {
 		private void kick_authentication_channel (AuthenticationChannel channel) {
 			var source = new IdleSource ();
 			source.set_callback (() => {
-				channel.connection.close.begin (io_cancellable);
+				perform_kick.begin (channel);
 				return false;
 			});
 			source.attach (MainContext.get_thread_default ());
+		}
+
+		private async void perform_kick (AuthenticationChannel channel) {
+			try {
+				yield channel.connection.flush (io_cancellable);
+			} catch (GLib.Error e) {
+			}
+			try {
+				yield channel.connection.close (io_cancellable);
+			} catch (GLib.Error e) {
+			}
 		}
 
 		private async Peer setup_authorized_peer (uint connection_id, DBusConnection connection,
@@ -629,7 +798,7 @@ namespace Frida {
 			return filtered_apps;
 		}
 
-		private void enable_spawn_gating (ControlChannel requester) {
+		private void enable_spawn_gating (HashTable<string, Variant> options, ControlChannel requester) {
 			spawn_gaters.add (requester);
 			foreach (PendingSpawn spawn in pending_spawn.values) {
 				bool requester_has_access = find_node_accessible_by (requester, spawn.info.pid) != null;
@@ -948,16 +1117,11 @@ namespace Frida {
 			}
 
 			construct {
-				var builder = new VariantBuilder (VariantType.VARDICT);
-				builder.add ("{sv}", "format", new Variant.string ("rgba"));
-				builder.add ("{sv}", "width", new Variant.int64 (16));
-				builder.add ("{sv}", "height", new Variant.int64 (16));
-				var image = new Bytes (Base64.decode ("AAAAAAAAAAAAAAAAOjo6Dzo6OhQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOjo6TZCHbvlycnL4Ojo6iTo6OhMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOjo6aa6fdv7878f/+/Te/93d3f9xcXH3Ojo6gTo6Og8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOjo6F4KAfv//5Hn//fHK//r6+v/39/f/9/f3/9LS0v9kZGTzOjo6eDo6OgsAAAAAAAAAAAAAAAAAAAAAAAAAADo6Og6Tk5P/zc3N//z8/P/6+vr/8PDw/+7u7v/p6en/9PT0/8jIyP9XV1f2Ojo6SgAAAAAAAAAAAAAAAAAAAAA6OjoIb29v/8HBwf+5ubn/9/f3/+/v7//p6en/+Pj4/+np6f/o6Oj/4ODg/z09PcsAAAAAAAAAAAAAAAAAAAAAAAAAAjMzM1p8fHz/wsLC/7CwsP/x8fH/8/P0/9zc3f/09PT/+vr6/8vLy/9AQEDFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALS0tV2pqav7BwcH/rq6u/+bm5v/09PT/s7Oz/93d3f/R0dL/VVVVygAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjIyNRWlpa+7+/v/+wsLD/oaGh/4iIiP9NTU7/VVVW/0BAQf89PT61Pj4/BgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABsbG09NTU32urq6/4yMjP9ycnL/Pj4//1BQUf9tbW7/XFxd/z4+P8M+Pj8PAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAExMTTD09PfBzc3P/LCwsvDAwMbVEREX/f3+A/6ioqf9tbW7zPj4/lAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANDQ0vGRkZggAAAAAAAAAAJycnh0NDRP2GhojujIyP4EtLS4k/Pz8YAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjIyRoRUVFq21tbp5TU1ZUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACkpK10AAAAWAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="));
-				builder.add ("{sv}", "image", Variant.new_from_data (new VariantType ("ay"), image.get_data (), true, image));
-				_icon = builder.end ();
+				_icon = make_provider_icon (Frida.Data.Icons.get_portal_png_blob ().data);
 			}
 
-			public async HostSession create (HostSessionOptions? options, Cancellable? cancellable) throws Error, IOError {
+			public async HostSession create (HostSessionHub hub, HostSessionOptions? options, owned ConnectingFunc connecting,
+					Cancellable? cancellable) throws Error, IOError {
 				if (channel != null)
 					throw new Error.INVALID_OPERATION ("Already created");
 
@@ -1256,7 +1420,12 @@ namespace Frida {
 			}
 
 			public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
-				parent.enable_spawn_gating (this);
+				parent.enable_spawn_gating (make_parameters_dict (), this);
+			}
+
+			public async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+					Cancellable? cancellable) throws Error, IOError {
+				parent.enable_spawn_gating (options, this);
 			}
 
 			public async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError {

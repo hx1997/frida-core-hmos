@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class PortalClient : Object, AgentSessionProvider {
 		public signal void resume ();
@@ -246,8 +248,9 @@ namespace Frida {
 			bool stopping = io_cancellable.is_cancelled ();
 
 			foreach (var session in agent_sessions.values.to_array ()) {
+				unregister_session (session);
+
 				if (!stopping && session.persist_timeout != 0) {
-					unregister_session (session);
 					session.interrupt.begin (io_cancellable);
 					continue;
 				}

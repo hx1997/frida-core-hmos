@@ -9,7 +9,7 @@ namespace Frida {
 }
 
 namespace Frida.Test {
-	public static void run (string[] args) {
+	public void run (string[] args) {
 		Environment.init (ref args);
 
 		if (can_test_cross_arch_injection) {
@@ -27,7 +27,6 @@ namespace Frida.Test {
 										unowned string boot_args = tokens[1];
 										can_test_cross_arch_injection = "-arm64e_preview_abi" in boot_args;
 									} else {
-										assert (tokens.length == 1);
 										can_test_cross_arch_injection = false;
 									}
 								}
@@ -71,6 +70,8 @@ namespace Frida.Test {
 
 		Frida.SystemTest.add_tests ();
 
+		Frida.FileMonitorTest.add_tests ();
+
 #if HAVE_LOCAL_BACKEND
 		Frida.InjectorTest.add_tests ();
 
@@ -80,6 +81,10 @@ namespace Frida.Test {
 		Frida.GadgetTest.add_tests ();
 #endif
 		Frida.HostSessionTest.add_tests ();
+
+#if HAVE_BAREBONE_BACKEND
+		Frida.BareboneTest.add_tests ();
+#endif
 
 #if HAVE_COMPILER_BACKEND && !QNX
 		Frida.CompilerTest.add_tests ();
@@ -95,7 +100,7 @@ namespace Frida.Test {
 		public extern void deinit ();
 	}
 
-	public static string path_to_temporary_file (string name) {
+	public string path_to_temporary_file (string name) {
 		var prefix = "frida-tests-%u-".printf (Gum.Process.get_id ());
 #if QNX
 		return Path.build_filename (GLib.Environment.get_tmp_dir (), prefix + name);
@@ -231,7 +236,9 @@ namespace Frida.Test {
 		ARM_32,
 		ARM_64,
 		MIPS,
-		MIPSEL
+		MIPSEL,
+		RISCV32,
+		RISCV64
 	}
 
 	public enum Arch {

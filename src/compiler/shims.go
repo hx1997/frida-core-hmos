@@ -11,8 +11,26 @@ import (
 )
 
 var nodeGlobals = `
-export { Buffer } from 'node:buffer';
+export { Blob, Buffer } from 'node:buffer';
 export { default as process } from 'node:process';
+export const global = globalThis;
+export { ReadableStream } from 'node:stream/web';
+export { Response } from '@frida/fetch';
+`
+
+const requireWrapper = `
+import * as ns from %q;
+
+const exported = ns.default;
+if (exported === undefined) {
+  module.exports = ns;
+} else {
+  for (const key of Object.keys(ns)) {
+    if (key !== 'default' && !(key in exported))
+      exported[key] = ns[key];
+  }
+  module.exports = exported;
+}
 `
 
 //go:embed node_modules/@frida/*/package.json
@@ -27,12 +45,15 @@ func makeFridaShimsPlugin() esbuild.Plugin {
 	const (
 		nsBuiltins = "frida-builtins"
 		nsShim     = "frida-shim"
+		nsStub     = "frida-stub"
+		nsRequire  = "frida-shim-require"
 	)
 
 	const (
 		builtinFilter        = `^frida-builtins://(.+)$`
-		shimFilter           = `^(assert|base64-js|buffer|crypto|diagnostics_channel|events|fs|http|https|http-parser-js|ieee754|net|os|path|process|punycode|querystring|readable-stream|stream|string_decoder|timers|tty|url|util|vm)$`
-		shimNodePrefixFilter = `^node:(assert|buffer|crypto|diagnostics_channel|events|fs|http|https|net|os|path|process|punycode|querystring|stream|string_decoder|timers|tty|url|util|vm)$`
+		shimFilter           = `^(assert|base64-js|buffer|crypto|depd|diagnostics_channel|events|fs|http|https|http-parser-js|ieee754|net|os|path|process|punycode|querystring|readable-stream|stream|stream/web|string_decoder|timers|tty|url|util|vm|@frida/fetch)$`
+		stubFilter           = `^(node:)?(async_hooks|child_process|cluster|constants|dgram|dns|domain|http2|inspector|module|perf_hooks|readline|repl|tls|v8|worker_threads|zlib)$`
+		shimNodePrefixFilter = `^node:(assert|buffer|crypto|diagnostics_channel|events|fs|http|https|net|os|path|process|punycode|querystring|stream|stream/web|string_decoder|timers|tty|url|util|vm)$`
 	)
 
 	return esbuild.Plugin{
@@ -63,11 +84,32 @@ func makeFridaShimsPlugin() esbuild.Plugin {
 			registerShimResolve := func(pattern string) {
 				build.OnResolve(esbuild.OnResolveOptions{Filter: pattern},
 					func(args esbuild.OnResolveArgs) (esbuild.OnResolveResult, error) {
+						if args.Kind == esbuild.ResolveJSRequireCall {
+							return makeResolveResult(nsRequire, args.Path)
+						}
 						return makeResolveResult(nsShim, args.Path)
 					})
 			}
 			registerShimResolve(shimFilter)
 			registerShimResolve(shimNodePrefixFilter)
+
+			build.OnResolve(esbuild.OnResolveOptions{Filter: stubFilter},
+				func(args esbuild.OnResolveArgs) (esbuild.OnResolveResult, error) {
+					return esbuild.OnResolveResult{
+						Path:        strings.TrimPrefix(args.Path, "node:"),
+						Namespace:   nsStub,
+						SideEffects: esbuild.SideEffectsFalse,
+					}, nil
+				})
+
+			build.OnLoad(esbuild.OnLoadOptions{Filter: ".*", Namespace: nsStub},
+				func(args esbuild.OnLoadArgs) (esbuild.OnLoadResult, error) {
+					contents := "module.exports = {};"
+					return esbuild.OnLoadResult{
+						Contents: &contents,
+						Loader:   esbuild.LoaderJS,
+					}, nil
+				})
 
 			build.OnResolve(esbuild.OnResolveOptions{Filter: ".*", Namespace: nsShim},
 				func(args esbuild.OnResolveArgs) (esbuild.OnResolveResult, error) {
@@ -80,6 +122,24 @@ func makeFridaShimsPlugin() esbuild.Plugin {
 						}, nil
 					}
 					return makeResolveResult(nsShim, args.Path)
+				})
+
+			build.OnResolve(esbuild.OnResolveOptions{Filter: ".*", Namespace: nsRequire},
+				func(args esbuild.OnResolveArgs) (esbuild.OnResolveResult, error) {
+					return esbuild.OnResolveResult{
+						Path:        args.Path,
+						Namespace:   nsShim,
+						SideEffects: esbuild.SideEffectsFalse,
+					}, nil
+				})
+
+			build.OnLoad(esbuild.OnLoadOptions{Filter: ".*", Namespace: nsRequire},
+				func(args esbuild.OnLoadArgs) (esbuild.OnLoadResult, error) {
+					contents := fmt.Sprintf(requireWrapper, args.Path)
+					return esbuild.OnLoadResult{
+						Contents: &contents,
+						Loader:   esbuild.LoaderJS,
+					}, nil
 				})
 
 			build.OnLoad(esbuild.OnLoadOptions{Filter: ".*", Namespace: nsShim},
@@ -131,6 +191,7 @@ var shimMap = map[string]string{
 	"base64-js":           "@frida/base64-js",
 	"buffer":              "@frida/buffer",
 	"crypto":              "@frida/crypto",
+	"depd":                "@frida/depd",
 	"diagnostics_channel": "@frida/diagnostics_channel",
 	"events":              "@frida/events",
 	"fs":                  "frida-fs",
@@ -146,6 +207,7 @@ var shimMap = map[string]string{
 	"querystring":         "@frida/querystring",
 	"readable-stream":     "@frida/readable-stream",
 	"stream":              "@frida/stream",
+	"stream/web":          "@frida/web-streams",
 	"string_decoder":      "@frida/string_decoder",
 	"timers":              "@frida/timers",
 	"tty":                 "@frida/tty",

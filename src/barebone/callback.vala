@@ -1,40 +1,42 @@
+using Efni;
+
 [CCode (gir_namespace = "FridaBarebone", gir_version = "1.0")]
 namespace Frida.Barebone {
 	public sealed class Callback : Object {
 		private uint64 code;
 		private CallbackHandler handler;
 		private Machine machine;
-		private GDB.Client gdb;
-		private GDB.Breakpoint breakpoint;
+		private Debugger debugger;
+		private DebuggerBreakpoint breakpoint;
 
 		private Cancellable io_cancellable = new Cancellable ();
 
 		public async Callback (uint64 code, CallbackHandler handler, Machine machine, Cancellable? cancellable)
-				throws Error, IOError {
+				throws Efni.Error, IOError {
 			this.code = code;
 			this.handler = handler;
 			this.machine = machine;
-			this.gdb = machine.gdb;
+			this.debugger = machine.debugger;
 
-			gdb.notify["state"].connect (on_gdb_state_changed);
+			debugger.notify["state"].connect (on_gdb_state_changed);
 
-			breakpoint = yield gdb.add_breakpoint (SOFT, machine.address_from_funcptr (code),
+			breakpoint = yield debugger.add_breakpoint (SOFT, machine.address_from_funcptr (code),
 				machine.breakpoint_size_from_funcptr (code), cancellable);
 		}
 
 		~Callback () {
-			gdb.notify["state"].disconnect (on_gdb_state_changed);
+			debugger.notify["state"].disconnect (on_gdb_state_changed);
 		}
 
-		public async void destroy (Cancellable? cancellable) throws Error, IOError {
+		public async void destroy (Cancellable? cancellable) throws Efni.Error, IOError {
 			yield breakpoint.remove (cancellable);
 		}
 
 		private void on_gdb_state_changed (Object object, ParamSpec pspec) {
-			if (gdb.state != STOPPED)
+			if (debugger.state != STOPPED)
 				return;
 
-			GDB.Exception? exception = gdb.exception;
+			DebuggerException? exception = debugger.exception;
 			if (exception == null)
 				return;
 
@@ -44,7 +46,7 @@ namespace Frida.Barebone {
 			handle_invocation.begin (exception.thread);
 		}
 
-		private async void handle_invocation (GDB.Thread thread) throws Error, IOError {
+		private async void handle_invocation (DebuggerThread thread) throws Efni.Error, IOError {
 			uint arity = handler.arity;
 
 			var frame = yield machine.load_call_frame (thread, arity, io_cancellable);
@@ -59,7 +61,7 @@ namespace Frida.Barebone {
 			frame.force_return ();
 			yield frame.commit (io_cancellable);
 
-			yield gdb.continue (io_cancellable);
+			yield debugger.resume (io_cancellable);
 		}
 	}
 
@@ -69,6 +71,6 @@ namespace Frida.Barebone {
 		}
 
 		public abstract async uint64 handle_invocation (uint64[] args, CallFrame frame, Cancellable? cancellable)
-			throws Error, IOError;
+			throws Efni.Error, IOError;
 	}
 }

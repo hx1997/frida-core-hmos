@@ -1,3 +1,5 @@
+using Efni;
+
 [CCode (gir_namespace = "FridaBarebone", gir_version = "1.0")]
 namespace Frida.Barebone {
 	private sealed class RustModule : Object {
@@ -23,7 +25,7 @@ namespace Frida.Barebone {
 		private Callback console_log_callback;
 
 		public async RustModule.from_string (string str, Gee.Map<string, uint64?> symbols, Gee.List<string> dependencies,
-				Machine machine, Allocator allocator, Cancellable? cancellable) throws Error, IOError {
+				Machine machine, Allocator allocator, Cancellable? cancellable) throws Efni.Error, IOError {
 			var assets = yield new CompilationAssets (str, symbols, dependencies, machine, cancellable);
 
 			int exit_status;
@@ -73,32 +75,24 @@ namespace Frida.Barebone {
 				yield tool.communicate_utf8_async (null, cancellable, out output, null);
 				exit_status = tool.get_exit_status ();
 			} catch (GLib.Error e) {
-				throw new Error.NOT_SUPPORTED ("%s", e.message);
+				throw new Efni.Error.NOT_SUPPORTED ("%s", e.message);
 			}
 			if (exit_status != 0)
-				throw new Error.INVALID_ARGUMENT ("Compilation failed: %s", output.chomp ());
+				throw new Efni.Error.INVALID_ARGUMENT ("Compilation failed: %s", output.chomp ());
 
 			try {
 				elf = new Gum.ElfModule.from_file (assets.output_elf.get_path ());
 			} catch (Gum.Error e) {
-				throw new Error.NOT_SUPPORTED ("%s", e.message);
+				throw new Efni.Error.NOT_SUPPORTED ("%s", e.message);
 			}
 
-			size_t vm_size = (size_t) elf.mapped_size;
+			var raw_elf = new Bytes.static (elf.get_file_data ());
 
 			size_t page_size = yield machine.query_page_size (cancellable);
-			uint num_pages = (uint) (vm_size / page_size);
-			if (vm_size % page_size != 0)
-				num_pages++;
 
-			var gdb = machine.gdb;
+			allocation = yield inject_elf (elf, raw_elf, page_size, machine, allocator, uploaded => {}, cancellable);
 
-			allocation = yield allocator.allocate (num_pages * page_size, page_size, cancellable);
 			uint64 base_va = allocation.virtual_address;
-
-			Bytes relocated_image = machine.relocate (elf, base_va);
-			yield gdb.write_byte_array (base_va, relocated_image, cancellable);
-
 			uint64 console_log_trap = 0;
 			elf.enumerate_symbols (e => {
 				if (e.name == "")
@@ -116,38 +110,14 @@ namespace Frida.Barebone {
 			});
 
 			if (console_log_trap != 0) {
-				console_log_callback = yield new Callback (console_log_trap, new ConsoleLogHandler (this, gdb),
-					machine, cancellable);
+				var handler = new ConsoleLogHandler (machine.debugger);
+				handler.output.connect (on_console_output);
+				console_log_callback = yield new Callback (console_log_trap, handler, machine, cancellable);
 			}
 		}
 
-		private class ConsoleLogHandler : Object, CallbackHandler {
-			public uint arity {
-				get { return 2; }
-			}
-
-			private weak RustModule parent;
-			private GDB.Client gdb;
-
-			public ConsoleLogHandler (RustModule parent, GDB.Client gdb) {
-				this.parent = parent;
-				this.gdb = gdb;
-			}
-
-			public async uint64 handle_invocation (uint64[] args, CallFrame frame, Cancellable? cancellable)
-					throws Error, IOError {
-				var message = args[0];
-				var len = (long) args[1];
-
-				Bytes str_bytes = yield gdb.read_byte_array (message, len, cancellable);
-				unowned uint8[] str_data = str_bytes.get_data ();
-				unowned string str_raw = (string) str_data;
-				string str = str_raw.substring (0, len);
-
-				parent.console_output (str);
-
-				return 0;
-			}
+		private void on_console_output (string message) {
+			console_output (message);
 		}
 
 		private const string CRATE_NAME = "rustmodule";
@@ -176,7 +146,7 @@ namespace Frida.Barebone {
 			public File output_elf;
 
 			public async CompilationAssets (string code, Gee.Map<string, uint64?> symbols, Gee.List<string> dependencies,
-					Machine machine, Cancellable? cancellable) throws Error, IOError {
+					Machine machine, Cancellable? cancellable) throws Efni.Error, IOError {
 				try {
 					int io_priority = Priority.DEFAULT;
 
@@ -203,14 +173,14 @@ namespace Frida.Barebone {
 
 					yield write_text_file (workdir, "module.lds", make_linker_script (code, symbols), cancellable);
 				} catch (GLib.Error e) {
-					throw new Error.PERMISSION_DENIED ("%s", e.message);
+					throw new Efni.Error.PERMISSION_DENIED ("%s", e.message);
 				}
 			}
 
 			~CompilationAssets () {
 				try {
 					FS.rmtree (workdir);
-				} catch (Error e) {
+				} catch (Efni.Error e) {
 				}
 			}
 
@@ -221,7 +191,7 @@ namespace Frida.Barebone {
 					.append (prettify_text_asset (BUILTINS))
 					.append_c ('\n');
 
-				if (machine.gdb.arch == ARM64)
+				if (machine.debugger.arch == ARM64)
 					main_rs.append (prettify_text_asset (BUILTINS_ARM64));
 
 				main_rs.append (code);

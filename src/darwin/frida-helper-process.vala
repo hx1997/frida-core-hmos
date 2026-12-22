@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class DarwinHelperProcess : Object, DarwinHelper {
 		public uint pid {
@@ -12,6 +14,8 @@ namespace Frida {
 		}
 
 		private ResourceStore _resource_store;
+		private Bytes? shared_blob;
+		private UnixInputStream? shared_memory;
 
 		private Pid process_pid;
 		private DBusConnection connection;
@@ -44,11 +48,13 @@ namespace Frida {
 			process_pid = 0;
 
 			_resource_store = null;
+			shared_blob = null;
+			shared_memory = null;
 		}
 
 		private ResourceStore get_resource_store () throws Error {
 			if (_resource_store == null)
-				_resource_store = new ResourceStore (tempdir);
+				_resource_store = new ResourceStore ();
 			return _resource_store;
 		}
 
@@ -56,10 +62,10 @@ namespace Frida {
 			yield obtain (cancellable);
 		}
 
-		public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+		public async void enable_spawn_gating (SpawnGatingScope scope, Cancellable? cancellable) throws Error, IOError {
 			var helper = yield obtain (cancellable);
 			try {
-				yield helper.enable_spawn_gating (cancellable);
+				yield helper.enable_spawn_gating (scope, cancellable);
 			} catch (GLib.Error e) {
 				throw_helper_error (e);
 			}
@@ -83,9 +89,12 @@ namespace Frida {
 			}
 		}
 
-		public async uint spawn (string path, HostSpawnOptions options, Cancellable? cancellable) throws Error, IOError {
+		public async uint spawn (string path, HostSpawnOptions options, UnixInputStream? stdin_stream,
+				UnixOutputStream? stdout_stream, UnixOutputStream? stderr_stream, Cancellable? cancellable) throws Error, IOError {
 			var helper = yield obtain (cancellable);
 			try {
+				if (stdin_stream != null)
+					return yield helper.spawn_with_stdio (path, options, stdin_stream, stdout_stream, stderr_stream, cancellable);
 				return yield helper.spawn (path, options, cancellable);
 			} catch (GLib.Error e) {
 				throw_helper_error (e);
@@ -168,6 +177,15 @@ namespace Frida {
 			var helper = yield obtain (cancellable);
 			try {
 				yield helper.kill_application (identifier, cancellable);
+			} catch (GLib.Error e) {
+				throw_helper_error (e);
+			}
+		}
+
+		public async uint lookup_pid (string identifier, Cancellable? cancellable) throws Error, IOError {
+			var helper = yield obtain (cancellable);
+			try {
+				return yield helper.lookup_pid (identifier, cancellable);
 			} catch (GLib.Error e) {
 				throw_helper_error (e);
 			}
@@ -267,7 +285,36 @@ namespace Frida {
 		}
 
 		public async MappedLibraryBlob? try_mmap (Bytes blob, Cancellable? cancellable) throws Error, IOError {
-			return null;
+			var helper = yield obtain (cancellable);
+			try {
+				return yield helper.mmap_library (get_shared_memory (blob), blob.get_size (), cancellable);
+			} catch (GLib.Error e) {
+				return null;
+			}
+		}
+
+		private UnixInputStream get_shared_memory (Bytes blob) throws Error {
+			if (shared_blob != blob) {
+				string name = "/frida-%08x%08x".printf (Random.next_int (), Random.next_int ());
+				int fd = Posix.shm_open (name, Posix.O_RDWR | Posix.O_CREAT | Posix.O_EXCL, 0600);
+				if (fd == -1)
+					throw new Error.NOT_SUPPORTED ("Unable to create shared memory: %s", strerror (errno));
+				Posix.shm_unlink (name);
+				var memory = new UnixInputStream (fd, true);
+
+				size_t size = blob.get_size ();
+				if (Posix.ftruncate (fd, size) != 0)
+					throw new Error.NOT_SUPPORTED ("Unable to size shared memory: %s", strerror (errno));
+				void * address = Posix.mmap (null, size, Posix.PROT_READ | Posix.PROT_WRITE, Posix.MAP_SHARED, fd, 0);
+				if (address == Posix.MAP_FAILED)
+					throw new Error.NOT_SUPPORTED ("Unable to map shared memory: %s", strerror (errno));
+				Memory.copy (address, blob.get_data (), size);
+				Posix.munmap (address, size);
+
+				shared_blob = blob;
+				shared_memory = memory;
+			}
+			return shared_memory;
 		}
 
 		private async DarwinRemoteHelper obtain (Cancellable? cancellable) throws Error, IOError {
@@ -306,103 +353,115 @@ namespace Frida {
 		}
 
 		private async DarwinRemoteHelper launch_helper (Cancellable? cancellable) throws Error, IOError {
-			string? pending_socket_path = null;
 			Pid pending_pid = 0;
 			IOStream? pending_stream = null;
 			DBusConnection pending_connection = null;
 			DarwinRemoteHelper pending_proxy = null;
 
-			SocketService? service = null;
-			TimeoutSource? timeout_source = null;
+			bool child_exited = false;
+			int child_status = 0;
+			ChildExitMonitor? exit_monitor = null;
+			ulong exit_handler = 0;
+
+			DBusConnection? established = null;
+			GLib.Error? handshake_error = null;
+			bool handshake_done = false;
+			bool waiting = false;
 
 			try {
-				string tempdir;
 				HelperFile helper_file = get_resource_store ().helper;
 				string helper_path = helper_file.path;
-				if (helper_file is TemporaryHelperFile)
-					tempdir = Path.get_dirname (helper_path);
-				else
-					tempdir = Environment.get_tmp_dir ();
 
-				pending_socket_path = Path.build_filename (tempdir, Uuid.string_random ());
-				string socket_address = "unix:path=" + pending_socket_path;
+				int sv[2];
+				if (Posix.socketpair (Posix.AF_UNIX, Posix.SOCK_STREAM, 0, sv) != 0)
+					throw new Error.NOT_SUPPORTED ("Unable to allocate socketpair: %s", strerror (errno));
+				Posix.fcntl (sv[0], Posix.F_SETFD, Posix.FD_CLOEXEC);
+				var parent_fd = new FileDescriptor (sv[0]);
+				var peer_fd = new FileDescriptor (sv[1]);
 
-				service = new SocketService ();
-				SocketAddress effective_address;
-				service.add_address (new UnixSocketAddress.with_type (pending_socket_path, -1, PATH),
-					SocketType.STREAM, SocketProtocol.DEFAULT, null, out effective_address);
-				service.start ();
+				Socket parent_socket = new Socket.from_fd (parent_fd.steal ());
+				pending_stream = SocketConnection.factory_create_connection (parent_socket);
 
-				var main_context = MainContext.get_thread_default ();
-
-				var idle_source = new IdleSource ();
-				idle_source.set_callback (() => {
-					launch_helper.callback ();
-					return false;
-				});
-				idle_source.attach (main_context);
-
-				yield;
-
-				var incoming_handler = service.incoming.connect ((c) => {
-					pending_stream = c;
-					launch_helper.callback ();
-					return true;
-				});
-
-				var timer = new Timer ();
-				timeout_source = new TimeoutSource (10);
-				timeout_source.set_callback (() => {
-					launch_helper.callback ();
-					return Source.CONTINUE;
-				});
-				timeout_source.attach (main_context);
-
+				string socket_address = "socket-fd:%d".printf (peer_fd.handle);
 				string[] argv = { helper_path, socket_address };
 
-				GLib.SpawnFlags flags = GLib.SpawnFlags.LEAVE_DESCRIPTORS_OPEN | /* GLib.SpawnFlags.CLOEXEC_PIPES */ 256;
+				GLib.SpawnFlags flags =
+					GLib.SpawnFlags.LEAVE_DESCRIPTORS_OPEN |
+					GLib.SpawnFlags.DO_NOT_REAP_CHILD |
+					GLib.SpawnFlags.STDOUT_TO_DEV_NULL |
+					GLib.SpawnFlags.STDERR_TO_DEV_NULL |
+					/* GLib.SpawnFlags.STDIN_FROM_DEV_NULL */ 2048 |
+					/* GLib.SpawnFlags.CLOEXEC_PIPES */ 256;
+
 				GLib.Process.spawn_async (null, argv, null, flags, null, out pending_pid);
 
-				while (pending_stream == null && timer.elapsed () < 10.0 && !process_is_dead (pending_pid))
+				peer_fd = null;
+
+				GLib.SourceFunc resume = launch_helper.callback;
+
+				var handshake_cancellable = new Cancellable ();
+				ulong cancel_chain = 0;
+				if (cancellable != null) {
+					cancel_chain = cancellable.cancelled.connect (() => {
+						handshake_cancellable.cancel ();
+					});
+				}
+
+				var main_context = MainContext.get_thread_default ();
+				exit_monitor = new ChildExitMonitor (pending_pid, main_context);
+				exit_handler = exit_monitor.exited.connect ((status) => {
+					child_exited = true;
+					child_status = status;
+					handshake_cancellable.cancel ();
+				});
+
+				establish_dbus_connection.begin (pending_stream, handshake_cancellable, (obj, res) => {
+					try {
+						established = establish_dbus_connection.end (res);
+					} catch (GLib.Error e) {
+						handshake_error = e;
+					}
+					handshake_done = true;
+					if (waiting)
+						resume ();
+				});
+
+				waiting = true;
+				while (!handshake_done)
 					yield;
+				waiting = false;
 
-				service.disconnect (incoming_handler);
-				service.stop ();
-				service = null;
-				timeout_source.destroy ();
-				timeout_source = null;
+				if (cancel_chain != 0)
+					cancellable.disconnect (cancel_chain);
 
-				if (pending_stream == null)
-					throw new Error.TIMED_OUT ("Unexpectedly timed out while spawning helper process");
+				if (handshake_error != null && !child_exited)
+					exit_monitor.poll ();
 
-				pending_connection = yield new DBusConnection (pending_stream, ServerGuid.HOST_SESSION_SERVICE,
-					AUTHENTICATION_SERVER | AUTHENTICATION_ALLOW_ANONYMOUS, null, cancellable);
+				if (child_exited)
+					throw new Error.PROCESS_NOT_FOUND ("Helper exited during launch (status=%d)", child_status);
+				if (handshake_error != null)
+					throw handshake_error;
+
+				pending_connection = established;
 				pending_proxy = yield pending_connection.get_proxy (null, ObjectPath.HELPER, DO_NOT_LOAD_PROPERTIES,
 					cancellable);
+
 				if (pending_connection.is_closed ())
 					throw new Error.NOT_SUPPORTED ("Helper terminated prematurely");
 			} catch (GLib.Error e) {
-				bool died_unexpectedly = pending_pid != 0 && process_is_dead (pending_pid);
-
-				if (pending_pid != 0 && !died_unexpectedly)
+				if (pending_pid != 0 && !child_exited) {
 					Posix.kill ((Posix.pid_t) pending_pid, Posix.Signal.KILL);
-
-				if (timeout_source != null)
-					timeout_source.destroy ();
-
-				if (service != null)
-					service.stop ();
-
-				if (died_unexpectedly) {
-					throw new Error.PROCESS_NOT_FOUND ("Peer process (%d) died unexpectedly: %s",
-						pending_pid, e.message);
+					reap_later.begin (pending_pid);
 				}
+
 				if (e is Error)
 					throw (Error) e;
 				throw new Error.PERMISSION_DENIED ("%s", e.message);
 			} finally {
-				if (pending_socket_path != null)
-					Posix.unlink (pending_socket_path);
+				if (exit_monitor != null) {
+					exit_monitor.disconnect (exit_handler);
+					exit_monitor.stop ();
+				}
 			}
 
 			process_pid = pending_pid;
@@ -412,6 +471,7 @@ namespace Frida {
 
 			proxy = pending_proxy;
 			proxy.output.connect (on_output);
+			proxy.gating_cancelled.connect (on_gating_cancelled);
 			proxy.spawn_added.connect (on_spawn_added);
 			proxy.spawn_removed.connect (on_spawn_removed);
 			proxy.injected.connect (on_injected);
@@ -422,14 +482,16 @@ namespace Frida {
 			return proxy;
 		}
 
-		private static bool process_is_dead (uint pid) {
-			return Posix.kill ((Posix.pid_t) pid, 0) == -1 && Posix.errno == Posix.ESRCH;
+		private async DBusConnection establish_dbus_connection (IOStream stream, Cancellable? cancellable) throws GLib.Error {
+			return yield new DBusConnection (stream, ServerGuid.HOST_SESSION_SERVICE,
+				AUTHENTICATION_SERVER | AUTHENTICATION_ALLOW_ANONYMOUS, null, cancellable);
 		}
 
 		private void on_connection_closed (bool remote_peer_vanished, GLib.Error? error) {
 			obtain_request = null;
 
 			proxy.output.disconnect (on_output);
+			proxy.gating_cancelled.disconnect (on_gating_cancelled);
 			proxy.spawn_added.disconnect (on_spawn_added);
 			proxy.spawn_removed.disconnect (on_spawn_removed);
 			proxy.injected.disconnect (on_injected);
@@ -441,11 +503,18 @@ namespace Frida {
 			connection.on_closed.disconnect (on_connection_closed);
 			connection = null;
 
+			Pid pid = process_pid;
 			process_pid = 0;
+			if (pid != 0)
+				reap_later.begin (pid);
 		}
 
 		private void on_output (uint pid, int fd, uint8[] data) {
 			output (pid, fd, data);
+		}
+
+		private void on_gating_cancelled () {
+			gating_cancelled ();
 		}
 
 		private void on_spawn_added (HostSpawnInfo info) {
@@ -479,42 +548,37 @@ namespace Frida {
 			private set;
 		}
 
-#if HAVE_EMBEDDED_ASSETS && MACOS && ARM64
+#if HAVE_EMBEDDED_ASSETS
+		private ResourceDirectory resources;
+#endif
+
+#if MACOS && ARM64
 		private bool thinned = false;
 #endif
 
-		public ResourceStore (TemporaryDirectory tempdir) throws Error {
+		public ResourceStore () throws Error {
 #if HAVE_EMBEDDED_ASSETS
-			FileUtils.chmod (tempdir.path, 0755);
-
 			var blob = Frida.Data.Helper.get_frida_helper_blob ();
-			helper = new TemporaryHelperFile (
-				new TemporaryFile.from_stream ("frida-helper",
-					new MemoryInputStream.from_data (blob.data, null),
-					tempdir));
-			FileUtils.chmod (helper.path, 0700);
+			resources = ResourceDirectory.open ({ blob.name + " " + blob.digest });
+			helper = new InstalledHelperFile.for_path (
+				resources.provide (blob.name, new Bytes.static (blob.data), blob.digest, 0700));
 #else
-			helper = new InstalledHelperFile.for_path (Config.FRIDA_HELPER_PATH);
-#endif
-		}
-
-		~ResourceStore () {
-#if HAVE_EMBEDDED_ASSETS
-			((TemporaryHelperFile) helper).file.destroy ();
+			helper = new InstalledHelperFile.for_path (Frida.helper_path);
 #endif
 		}
 
 		public bool maybe_thin_helper_to_basic_abi () {
-#if HAVE_EMBEDDED_ASSETS && MACOS && ARM64
+#if MACOS && ARM64
 			if (thinned)
 				return false;
 
-			var blob = Frida.Data.Helper.get_frida_helper_blob ();
-
-			var input = new DataInputStream (new MemoryInputStream.from_data (blob.data, null));
-			input.byte_order = BIG_ENDIAN;
-
 			try {
+				uint8[] universal_data;
+				FileUtils.get_data (helper.path, out universal_data);
+
+				var input = new DataInputStream (new MemoryInputStream.from_data (universal_data, null));
+				input.byte_order = BIG_ENDIAN;
+
 				const uint32 fat_magic = 0xcafebabeU;
 				var magic = input.read_uint32 ();
 				if (magic != fat_magic)
@@ -546,9 +610,10 @@ namespace Frida {
 				if (arm64e_offset == 0 || arm64_offset == 0)
 					return false;
 
-				FileUtils.set_data (helper.path, blob.data[arm64_offset:arm64_offset + arm64_size]);
-				FileUtils.chmod (helper.path, 0700);
-
+				var thin = new Bytes (universal_data[arm64_offset:arm64_offset + arm64_size]);
+				string digest = Checksum.compute_for_bytes (SHA256, thin);
+				helper = new InstalledHelperFile.for_path (ResourceDirectory.open ({ "frida-helper-arm64 " + digest })
+					.provide ("frida-helper-arm64", thin, digest, 0700));
 				thinned = true;
 
 				return true;
@@ -557,6 +622,103 @@ namespace Frida {
 #endif
 
 			return false;
+		}
+	}
+
+	private class ChildExitMonitor : Object {
+		public signal void exited (int status);
+
+		private Pid pid;
+		private MainContext? context;
+
+		private TimeoutSource? source;
+
+		private uint interval_ms = 10;
+		private const uint MAX_INTERVAL_MS = 1000;
+
+		public ChildExitMonitor (Pid pid, MainContext? ctx = null) {
+			this.pid = pid;
+
+			context = ctx ?? MainContext.get_thread_default ();
+
+			arm ();
+		}
+
+		public void stop () {
+			if (source != null) {
+				source.destroy ();
+				source = null;
+			}
+		}
+
+		public bool poll () {
+			if (source == null)
+				return false;
+
+			int status;
+			if (!try_reap (pid, out status))
+				return false;
+
+			stop ();
+			exited (status);
+			return true;
+		}
+
+		private void arm () {
+			source = new TimeoutSource (interval_ms);
+			source.set_callback (() => {
+				int status;
+				if (try_reap (pid, out status)) {
+					stop ();
+					exited (status);
+					return Source.REMOVE;
+				}
+
+				if (interval_ms < MAX_INTERVAL_MS) {
+					interval_ms = uint.min (MAX_INTERVAL_MS, 2 * interval_ms);
+					stop ();
+					arm ();
+					return Source.REMOVE;
+				}
+
+				return Source.CONTINUE;
+			});
+			source.attach (context);
+		}
+
+		private static bool try_reap (Pid pid, out int status) {
+			status = 0;
+			var r = Posix.waitpid ((Posix.pid_t) pid, out status, Posix.WNOHANG);
+			if (r > 0)
+				return true;
+			if (r == 0)
+				return false;
+
+			if (Posix.errno == Posix.EINTR)
+				return false;
+
+			if (Posix.errno == Posix.ECHILD)
+				return true;
+
+			return true;
+		}
+	}
+
+	private async void reap_later (Pid pid) {
+		var monitor = new ChildExitMonitor (pid);
+
+		bool done = false;
+		ulong h = monitor.exited.connect ((status) => {
+			done = true;
+			reap_later.callback ();
+		});
+
+		try {
+			while (!done)
+				yield;
+		} finally {
+			monitor.disconnect (h);
+			monitor.stop ();
 		}
 	}
 }

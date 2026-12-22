@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class DarwinHostSessionBackend : LocalHostSessionBackend {
 		protected override LocalHostSessionProvider make_provider () {
@@ -29,11 +31,6 @@ namespace Frida {
 			construct;
 		}
 
-		public string? sysroot {
-			get;
-			construct;
-		}
-
 		public bool report_crashes {
 			get;
 			construct;
@@ -44,22 +41,10 @@ namespace Frida {
 #if HAVE_EMBEDDED_ASSETS
 				return null;
 #else
-				unowned string path = Config.FRIDA_AGENT_PATH;
-# if IOS || TVOS
-				unowned string? cryptex_path = Environment.get_variable ("CRYPTEX_MOUNT_PATH");
-				if (cryptex_path != null)
-					return cryptex_path + path;
-# endif
-				unowned string? root_path = sysroot;
-				if (root_path != null)
-					return root_path + path;
-
-				return path;
+				return Frida.agent_path;
 #endif
 			}
 		}
-
-		private AgentContainer? system_session_container;
 
 		private Fruitjector fruitjector;
 		private AgentResource? agent;
@@ -70,18 +55,17 @@ namespace Frida {
 		private ApplicationEnumerator application_enumerator = new ApplicationEnumerator ();
 		private ProcessEnumerator process_enumerator = new ProcessEnumerator ();
 
-		public DarwinHostSession (owned DarwinHelper helper, owned TemporaryDirectory tempdir, owned string? sysroot = null,
-				bool report_crashes = true) {
+		public DarwinHostSession (owned DarwinHelper helper, owned TemporaryDirectory tempdir, bool report_crashes = true) {
 			Object (
 				helper: helper,
 				tempdir: tempdir,
-				sysroot: sysroot,
 				report_crashes: report_crashes
 			);
 		}
 
 		construct {
 			helper.output.connect (on_output);
+			helper.gating_cancelled.connect (on_spawn_gating_cancelled);
 			helper.spawn_added.connect (on_spawn_added);
 			helper.spawn_removed.connect (on_spawn_removed);
 
@@ -92,11 +76,12 @@ namespace Frida {
 
 #if HAVE_EMBEDDED_ASSETS
 			var blob = Frida.Data.Agent.get_frida_agent_dylib_blob ();
-			agent = new AgentResource (blob.name, new Bytes.static (blob.data), tempdir);
+			agent = new AgentResource (blob.name, copy_to_aligned_pages (blob.data), blob.digest);
 #endif
 
 #if IOS || TVOS
 			fruit_controller = new FruitController (this, io_cancellable);
+			fruit_controller.gating_cancelled.connect (on_spawn_gating_cancelled);
 			fruit_controller.spawn_added.connect (on_spawn_added);
 			fruit_controller.spawn_removed.connect (on_spawn_removed);
 			fruit_controller.process_crashed.connect (on_process_crashed);
@@ -108,6 +93,7 @@ namespace Frida {
 
 #if IOS || TVOS
 			yield fruit_controller.close (cancellable);
+			fruit_controller.gating_cancelled.disconnect (on_spawn_gating_cancelled);
 			fruit_controller.spawn_added.disconnect (on_spawn_added);
 			fruit_controller.spawn_removed.disconnect (on_spawn_removed);
 			fruit_controller.process_crashed.disconnect (on_process_crashed);
@@ -123,13 +109,9 @@ namespace Frida {
 			injector.uninjected.disconnect (on_uninjected);
 			yield injector.close (cancellable);
 
-			if (system_session_container != null) {
-				yield system_session_container.destroy (cancellable);
-				system_session_container = null;
-			}
-
 			yield helper.close (cancellable);
 			helper.output.disconnect (on_output);
+			helper.gating_cancelled.disconnect (on_spawn_gating_cancelled);
 			helper.spawn_added.disconnect (on_spawn_added);
 			helper.spawn_removed.disconnect (on_spawn_removed);
 
@@ -171,16 +153,16 @@ namespace Frida {
 #else
 			string path;
 #if HAVE_EMBEDDED_ASSETS
-			path = agent.get_file ().path;
+			path = agent.get_path ();
 #else
 			path = agent_path;
 #endif
 
-			system_session_container = yield AgentContainer.create (path, cancellable);
+			var container = yield obtain_shared_agent_container (path, cancellable);
 
-			connection = system_session_container.connection;
+			connection = container.connection;
 
-			return system_session_container;
+			return container;
 #endif
 		}
 
@@ -199,11 +181,17 @@ namespace Frida {
 			return yield process_enumerator.enumerate_processes (ProcessQueryOptions._deserialize (options));
 		}
 
-		public override async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+		public override async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+				Cancellable? cancellable) throws Error, IOError {
+			var scope = SpawnGatingOptions._deserialize (options).scope;
 #if IOS || TVOS
+			if (scope == PROCESSES)
+				throw new Error.NOT_SUPPORTED (
+					"Process-level gating is unavailable on this OS; use the 'applications' scope");
+
 			yield fruit_controller.enable_spawn_gating (cancellable);
 #else
-			yield helper.enable_spawn_gating (cancellable);
+			yield helper.enable_spawn_gating (scope, cancellable);
 #endif
 		}
 
@@ -213,6 +201,8 @@ namespace Frida {
 #else
 			yield helper.disable_spawn_gating (cancellable);
 #endif
+
+			spawn_gating_disabled (APPLICATION_REQUESTED);
 		}
 
 		public override async HostSpawnInfo[] enumerate_pending_spawn (Cancellable? cancellable) throws Error, IOError {
@@ -225,12 +215,26 @@ namespace Frida {
 
 		public override async uint spawn (string program, HostSpawnOptions options, Cancellable? cancellable)
 				throws Error, IOError {
-#if IOS || TVOS
-			if (!program.has_prefix ("/"))
-				return yield fruit_controller.spawn (program, options, cancellable);
+			string path = program;
+
+#if MACOS
+			if (!path.has_prefix ("/"))
+				path = _path_for_application_identifier (path);
+#elif IOS || TVOS
+			if (!path.has_prefix ("/"))
+				return yield fruit_controller.spawn (path, options, cancellable);
 #endif
 
-			return yield helper.spawn (program, options, cancellable);
+			UnixInputStream? stdin_stream = null;
+			UnixOutputStream? stdout_stream = null;
+			UnixOutputStream? stderr_stream = null;
+			if (options.stdio == INHERIT) {
+				stdin_stream = new UnixInputStream (0, false);
+				stdout_stream = new UnixOutputStream (1, false);
+				stderr_stream = new UnixOutputStream (2, false);
+			}
+
+			return yield helper.spawn (path, options, stdin_stream, stdout_stream, stderr_stream, cancellable);
 		}
 
 		protected override async void await_exec_transition (uint pid, Cancellable? cancellable) throws Error, IOError {
@@ -290,6 +294,10 @@ namespace Frida {
 			output (pid, fd, data);
 		}
 
+		private void on_spawn_gating_cancelled () {
+			spawn_gating_disabled (WATCHDOG_TIMEOUT);
+		}
+
 		private void on_spawn_added (HostSpawnInfo info) {
 			spawn_added (info);
 		}
@@ -333,10 +341,39 @@ namespace Frida {
 
 			base.on_uninjected (id);
 		}
+
+		public extern static string _path_for_application_identifier (string identifier) throws Error;
+
+#if HAVE_EMBEDDED_ASSETS
+		private static Bytes copy_to_aligned_pages (uint8[] data) {
+			size_t page_size = Gum.query_page_size ();
+			size_t size = data.length;
+			uint8 * pages = (uint8 *) Gum.memory_allocate (null, size, page_size, READ | WRITE);
+			Memory.copy (pages, data, size);
+			unowned uint8[] view = (uint8[]) pages;
+			view.length = (int) size;
+			return Bytes.new_with_owner<AlignedPages> (view, new AlignedPages (pages, size));
+		}
+
+		private class AlignedPages {
+			private uint8 * pages;
+			private size_t size;
+
+			public AlignedPages (uint8 * pages, size_t size) {
+				this.pages = pages;
+				this.size = size;
+			}
+
+			~AlignedPages () {
+				Gum.memory_free (pages, size);
+			}
+		}
+#endif
 	}
 
 #if IOS || TVOS
 	private sealed class FruitController : Object, MappedAgentContainer {
+		public signal void gating_cancelled ();
 		public signal void spawn_added (HostSpawnInfo info);
 		public signal void spawn_removed (HostSpawnInfo info);
 		public signal void process_crashed (CrashInfo crash);
@@ -358,9 +395,11 @@ namespace Frida {
 
 		private LaunchdAgent launchd_agent;
 
+		private bool launchd_agent_available = true;
 		private bool spawn_gating_enabled = false;
 		private Gee.HashMap<string, Promise<uint>> spawn_requests = new Gee.HashMap<string, Promise<uint>> ();
 		private Gee.HashMap<uint, HostSpawnInfo?> pending_spawn = new Gee.HashMap<uint, HostSpawnInfo?> ();
+		private SpawnGatingWatchdog watchdog = new SpawnGatingWatchdog ();
 
 		private CrashReporterState crash_reporter_state;
 		private Gee.HashMap<uint, ReportCrashAgent> crash_agents = new Gee.HashMap<uint, ReportCrashAgent> ();
@@ -399,6 +438,8 @@ namespace Frida {
 
 			helper.process_resumed.connect (on_process_resumed);
 			helper.process_killed.connect (on_process_killed);
+
+			watchdog.expired.connect (on_watchdog_expired);
 		}
 
 		~FruitController () {
@@ -417,6 +458,7 @@ namespace Frida {
 				try {
 					yield disable_spawn_gating (cancellable);
 				} catch (Error e) {
+				} catch (Efni.Error e) {
 				}
 			}
 
@@ -431,6 +473,8 @@ namespace Frida {
 
 		public async void disable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
 			spawn_gating_enabled = false;
+
+			watchdog.clear ();
 
 			yield launchd_agent.disable_spawn_gating (cancellable);
 
@@ -460,25 +504,22 @@ namespace Frida {
 
 			uint pid = 0;
 			try {
-				yield launchd_agent.prepare_for_launch (identifier, cancellable);
+				if (launchd_agent_available)
+					yield prepare_launchd_agent_for_launch (identifier, cancellable);
 
 				yield helper.launch (identifier, options, cancellable);
 
-				var timeout = new TimeoutSource.seconds (20);
-				timeout.set_callback (() => {
-					request.reject (new Error.TIMED_OUT ("Unexpectedly timed out while waiting for app to launch"));
-					return false;
-				});
-				timeout.attach (MainContext.get_thread_default ());
-				try {
-					pid = yield request.future.wait_async (cancellable);
-				} finally {
-					timeout.destroy ();
+				if (launchd_agent_available) {
+					pid = yield wait_for_launchd_agent_to_capture (request, cancellable);
+				} else {
+					pid = yield wait_for_application_pid (identifier, cancellable);
+					spawn_requests.unset (identifier);
 				}
 
 				helper.notify_launch_completed.begin (identifier, pid, io_cancellable);
 			} catch (GLib.Error e) {
-				launchd_agent.cancel_launch.begin (identifier, io_cancellable);
+				if (launchd_agent_available)
+					launchd_agent.cancel_launch.begin (identifier, io_cancellable);
 
 				if (!spawn_requests.unset (identifier)) {
 					var pending_pid = request.future.value;
@@ -492,10 +533,66 @@ namespace Frida {
 			return pid;
 		}
 
+		private async void prepare_launchd_agent_for_launch (string identifier, Cancellable? cancellable)
+				throws Error, IOError {
+			try {
+				yield launchd_agent.prepare_for_launch (identifier, cancellable);
+			} catch (Error e) {
+				if (!(e is Error.PERMISSION_DENIED || e is Error.NOT_SUPPORTED))
+					throw e;
+				launchd_agent_available = false;
+			}
+		}
+
+		private async uint wait_for_launchd_agent_to_capture (Promise<uint> request, Cancellable? cancellable)
+				throws Error, IOError {
+			var timeout = new TimeoutSource.seconds (20);
+			timeout.set_callback (() => {
+				request.reject (new Error.TIMED_OUT ("Unexpectedly timed out while waiting for app to launch"));
+				return false;
+			});
+			timeout.attach (MainContext.get_thread_default ());
+			try {
+				return yield request.future.wait_async (cancellable);
+			} finally {
+				timeout.destroy ();
+			}
+		}
+
+		private async uint wait_for_application_pid (string identifier, Cancellable? cancellable) throws Error, IOError {
+			var deadline = get_monotonic_time () + 5 * TimeSpan.SECOND;
+			while (true) {
+				uint pid = yield helper.lookup_pid (identifier, cancellable);
+				if (pid != 0)
+					return pid;
+
+				if (get_monotonic_time () >= deadline)
+					throw new Error.TIMED_OUT ("Unexpectedly timed out while waiting for app to launch");
+
+				var main_context = MainContext.get_thread_default ();
+
+				var timeout_source = new TimeoutSource (20);
+				timeout_source.set_callback (wait_for_application_pid.callback);
+				timeout_source.attach (main_context);
+
+				var cancel_source = new CancellableSource (cancellable);
+				cancel_source.set_callback (wait_for_application_pid.callback);
+				cancel_source.attach (main_context);
+
+				yield;
+
+				cancel_source.destroy ();
+				timeout_source.destroy ();
+
+				cancellable.set_error_if_cancelled ();
+			}
+		}
+
 		public async bool try_resume (uint pid, Cancellable? cancellable) throws Error, IOError {
 			HostSpawnInfo? info;
 			if (!pending_spawn.unset (pid, out info))
 				return false;
+			watchdog.cancel (pid);
 			spawn_removed (info);
 
 			yield helper.resume (pid, cancellable);
@@ -628,6 +725,11 @@ namespace Frida {
 			launchd_agent.claim_process.begin (pid, io_cancellable);
 		}
 
+		private void on_watchdog_expired () {
+			disable_spawn_gating.begin (io_cancellable);
+			gating_cancelled ();
+		}
+
 		private async void handle_spawn (HostSpawnInfo info) {
 			try {
 				var pid = info.pid;
@@ -646,6 +748,7 @@ namespace Frida {
 				}
 
 				pending_spawn[pid] = info;
+				watchdog.arm (pid);
 				spawn_added (info);
 			} catch (GLib.Error e) {
 			}
@@ -845,8 +948,8 @@ namespace Frida {
 			construct;
 		}
 
-		public LaunchdAgent (DarwinHostSession host_session, Cancellable io_cancellable) {
-			Object (host_session: host_session, io_cancellable: io_cancellable);
+		public LaunchdAgent (HostSessionConnection connection, Cancellable io_cancellable) {
+			Object (connection: connection, io_cancellable: io_cancellable);
 		}
 
 		construct {
@@ -905,7 +1008,7 @@ namespace Frida {
 
 			try {
 				if (path == XPC_PROXY_PATH) {
-					var agent = new XpcProxyAgent ((DarwinHostSession) host_session, identifier, pid);
+					var agent = new XpcProxyAgent (connection, identifier, pid);
 					yield agent.run_until_exec (io_cancellable);
 				}
 
@@ -921,7 +1024,7 @@ namespace Frida {
 
 			try {
 				if (path == XPC_PROXY_PATH) {
-					var agent = new XpcProxyAgent ((DarwinHostSession) host_session, identifier, pid);
+					var agent = new XpcProxyAgent (connection, identifier, pid);
 					yield agent.run_until_exec (io_cancellable);
 				}
 
@@ -937,7 +1040,8 @@ namespace Frida {
 
 		protected override async string? load_source (Cancellable? cancellable) throws Error, IOError {
 			string * raw_source = Frida.Data.Darwin.get_launchd_js_blob ().data;
-			return raw_source->replace ("@REPORT_CRASHES@", ((DarwinHostSession) host_session).report_crashes.to_string ());
+			return raw_source->replace ("@REPORT_CRASHES@",
+				((DarwinHostSession) connection.host_session).report_crashes.to_string ());
 		}
 	}
 
@@ -952,8 +1056,8 @@ namespace Frida {
 			construct;
 		}
 
-		public XpcProxyAgent (DarwinHostSession host_session, string identifier, uint pid) {
-			Object (host_session: host_session, identifier: identifier, pid: pid);
+		public XpcProxyAgent (HostSessionConnection connection, string identifier, uint pid) {
+			Object (connection: connection, identifier: identifier, pid: pid);
 		}
 
 		construct {
@@ -965,7 +1069,7 @@ namespace Frida {
 		public async void run_until_exec (Cancellable? cancellable) throws Error, IOError {
 			yield ensure_loaded (cancellable);
 
-			var helper = ((DarwinHostSession) host_session).helper;
+			var helper = ((DarwinHostSession) connection.host_session).helper;
 			yield helper.resume (pid, cancellable);
 
 			yield wait_for_unload (cancellable);
@@ -1002,10 +1106,10 @@ namespace Frida {
 			construct;
 		}
 
-		public ReportCrashAgent (DarwinHostSession host_session, uint pid, MappedAgentContainer mapped_agent_container,
+		public ReportCrashAgent (HostSessionConnection connection, uint pid, MappedAgentContainer mapped_agent_container,
 				Cancellable io_cancellable) {
 			Object (
-				host_session: host_session,
+				connection: connection,
 				pid: pid,
 				mapped_agent_container: mapped_agent_container,
 				io_cancellable: io_cancellable
@@ -1052,7 +1156,7 @@ namespace Frida {
 
 			var parameters = make_parameters_dict ();
 			try {
-				var header = new Json.Reader (Json.from_string (raw_header));
+				var header = make_json_reader (raw_header);
 				foreach (string member in header.list_members ()) {
 					header.read_member (member);
 
@@ -1226,9 +1330,9 @@ namespace Frida {
 			construct;
 		}
 
-		public OSAnalyticsAgent (DarwinHostSession host_session, uint pid, Cancellable io_cancellable) {
+		public OSAnalyticsAgent (HostSessionConnection connection, uint pid, Cancellable io_cancellable) {
 			Object (
-				host_session: host_session,
+				connection: connection,
 				pid: pid,
 				io_cancellable: io_cancellable
 			);

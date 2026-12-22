@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/frida/idun.git
+revision = c769aee1e340105791ce387f767462dc19585af2
+depth = 1
+
+[provide]
+dependency_names = idun-1.0
+

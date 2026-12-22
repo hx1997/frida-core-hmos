@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -9,9 +8,11 @@ import (
 	"sync"
 	"time"
 
-	tscore "github.com/frida/typescript-go/pkg/core"
-	"github.com/frida/typescript-go/pkg/tsoptions"
-	"github.com/frida/typescript-go/pkg/tspath"
+	tscore "github.com/frida/TypeScript/tsc/pkg/core"
+	"github.com/frida/TypeScript/tsc/pkg/json"
+	"github.com/frida/TypeScript/tsc/pkg/locale"
+	"github.com/frida/TypeScript/tsc/pkg/tsoptions"
+	"github.com/frida/TypeScript/tsc/pkg/tspath"
 )
 
 type TSConfigCache struct {
@@ -27,6 +28,8 @@ type TSConfigCache struct {
 }
 
 type ConfigChangeCallback func()
+
+const noInputsWereFound = 18003
 
 func NewTSConfigCache(
 	projectRoot string,
@@ -85,15 +88,20 @@ func (c *TSConfigCache) GetCompilerOptions(
 		host,
 		c.projectRoot,
 		nil,
+		nil,
 		c.tsconfigPath,
-		nil, nil, nil,
+		nil,
+		nil,
 	)
 
-	if len(parsedCommandLine.Errors) > 0 {
-		var msgs []string
-		for _, diag := range parsedCommandLine.Errors {
-			msgs = append(msgs, diag.Message())
+	var msgs []string
+	for _, diag := range parsedCommandLine.Errors {
+		if diag.Code() == noInputsWereFound {
+			continue
 		}
+		msgs = append(msgs, diag.Localize(locale.Default))
+	}
+	if len(msgs) > 0 {
 		return nil, "", fmt.Errorf(
 			"Failed to parse %s: %s",
 			c.tsconfigPath,
@@ -102,19 +110,21 @@ func (c *TSConfigCache) GetCompilerOptions(
 	}
 
 	newOpts := parsedCommandLine.CompilerOptions()
-	newOpts.Module = tscore.ModuleKindNode16
-	newOpts.ModuleResolution = tscore.ModuleResolutionKindNode16
+	newOpts.Module = tscore.ModuleKindESNext
+	newOpts.ModuleResolution = tscore.ModuleResolutionKindBundler
+	newOpts.RewriteRelativeImportExtensions = tscore.TSTrue
 	newOpts.NoEmit = tscore.TSFalse
 
-	sourceMapOptVal := boolToTristate(c.sourceMap)
-	newOpts.SourceMap = sourceMapOptVal
-	newOpts.InlineSourceMap = sourceMapOptVal
+	newOpts.InlineSourceMap = boolToTristate(c.sourceMap)
 
 	if newOpts.Target == tscore.ScriptTargetNone {
 		newOpts.Target = tscore.ScriptTargetES2022
 	}
 	if newOpts.Lib == nil {
 		newOpts.Lib = []string{"lib.es2022.d.ts"}
+	}
+	if newOpts.Types == nil {
+		newOpts.Types = []string{"*"}
 	}
 	if newOpts.SkipLibCheck == tscore.TSUnknown {
 		newOpts.SkipLibCheck = tscore.TSTrue
@@ -123,7 +133,10 @@ func (c *TSConfigCache) GetCompilerOptions(
 		newOpts.Strict = tscore.TSTrue
 	}
 
-	tsconfigData, _ := json.Marshal(parsedCommandLine.ParsedConfig)
+	tsconfigData, err := json.Marshal(parsedCommandLine.ParsedConfig)
+	if err != nil {
+		return nil, "", fmt.Errorf("Unable to serialize %q: %w", c.tsconfigPath, err)
+	}
 	tsconfigText = string(tsconfigData)
 
 	hadPreviousOpts := c.cachedOpts != nil

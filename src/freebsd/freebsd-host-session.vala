@@ -1,3 +1,5 @@
+using Efni;
+
 namespace Frida {
 	public sealed class FreebsdHostSessionBackend : LocalHostSessionBackend {
 		protected override LocalHostSessionProvider make_provider () {
@@ -12,8 +14,6 @@ namespace Frida {
 	}
 
 	public sealed class FreebsdHostSession : LocalHostSession {
-		private AgentContainer system_session_container;
-
 		private AgentDescriptor agent_desc;
 
 		private ApplicationEnumerator application_enumerator = new ApplicationEnumerator ();
@@ -41,11 +41,6 @@ namespace Frida {
 			binjector.uninjected.disconnect (on_uninjected);
 			binjector.output.disconnect (on_output);
 			yield injector.close (cancellable);
-
-			if (system_session_container != null) {
-				yield system_session_container.destroy (cancellable);
-				system_session_container = null;
-			}
 		}
 
 		protected override async AgentSessionProvider create_system_session_provider (Cancellable? cancellable,
@@ -55,11 +50,11 @@ namespace Frida {
 			PipeTransport.set_temp_directory (binjector.temp_directory);
 
 			var agent_filename = binjector.resource_store.ensure_copy_of (agent_desc);
-			system_session_container = yield AgentContainer.create (agent_filename, cancellable);
+			var container = yield obtain_shared_agent_container (agent_filename, cancellable);
 
-			connection = system_session_container.connection;
+			connection = container.connection;
 
-			return system_session_container;
+			return container;
 		}
 
 		public override async HostApplicationInfo get_frontmost_application (HashTable<string, Variant> options,
@@ -77,7 +72,8 @@ namespace Frida {
 			return yield process_enumerator.enumerate_processes (ProcessQueryOptions._deserialize (options));
 		}
 
-		public override async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
+		public override async void enable_spawn_gating_with_options (HashTable<string, Variant> options,
+				Cancellable? cancellable) throws Error, IOError {
 			throw new Error.NOT_SUPPORTED ("Not yet supported on this OS");
 		}
 
@@ -126,6 +122,18 @@ namespace Frida {
 				Cancellable? cancellable, out Object? transport) throws Error, IOError {
 			var binjector = (Binjector) injector;
 
+#if PROSPERO
+			var id = yield binjector.inject_library_resource (pid, agent_desc, "frida_agent_main",
+				make_agent_parameters (pid, "", options), cancellable);
+			injectee_by_pid[pid] = id;
+
+			var stream_request = new Promise<IOStream> ();
+			stream_request.resolve (binjector.request_control_channel (id));
+
+			transport = null;
+
+			return stream_request.future;
+#else
 			PipeTransport.set_temp_directory (binjector.temp_directory);
 
 			var t = new PipeTransport ();
@@ -139,6 +147,7 @@ namespace Frida {
 			transport = t;
 
 			return stream_request;
+#endif
 		}
 
 		private void on_output (uint pid, int fd, uint8[] data) {

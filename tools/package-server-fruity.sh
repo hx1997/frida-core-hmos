@@ -19,29 +19,33 @@ if [ ! -f "$executable" ]; then
   exit 4
 fi
 
-agent=$prefix/usr/lib/frida/frida-agent.dylib
+agent=$prefix/usr/lib/frida-1.0/frida-agent.dylib
 if [ ! -f "$agent" ]; then
   echo "$agent: not found" > /dev/stderr
   exit 5
 fi
 
-if [ "$arch" = "iphoneos-arm64" ]; then
-  rootless=1
-else
-  rootless=0
-fi
-
-if [ $rootless -eq 1 ]; then
-  sysroot=/var/jb
-else
-  sysroot=""
-fi
+case "$arch" in
+  iphoneos-arm | appletvos-arm64)
+    sysroot=""
+    legacy=1
+    ;;
+  *-roothide)
+    arch=${arch%-roothide}
+    sysroot=""
+    legacy=0
+    ;;
+  *)
+    sysroot=/var/jb
+    legacy=0
+    ;;
+esac
 
 tmpdir="$(mktemp -d /tmp/package-server.XXXXXX)"
 
 pkroot=$tmpdir$sysroot
 bindir=$pkroot/usr/sbin
-libdir=$pkroot/usr/lib/frida
+libdir=$pkroot/usr/lib/frida-1.0
 daedir=$pkroot/Library/LaunchDaemons
 
 mkdir -p "$bindir/"
@@ -66,7 +70,7 @@ mkdir -p "$daedir/"
   echo "	<array>"
   echo "		<string>$sysroot/usr/sbin/frida-server</string>"
   echo "	</array>"
-  if [ $rootless -eq 0 ]; then
+  if [ $legacy -eq 1 ]; then
     echo "	<key>EnvironmentVariables</key>"
     echo "	<dict>"
     echo "		<key>_MSSafeMode</key>"
@@ -79,7 +83,7 @@ mkdir -p "$daedir/"
   echo "	<string>Interactive</string>"
   echo "	<key>RunAtLoad</key>"
   echo "	<true/>"
-  if [ $rootless -eq 0 ]; then
+  if [ $legacy -eq 1 ]; then
     echo "	<key>LimitLoadToSessionType</key>"
     echo "	<string>System</string>"
   fi

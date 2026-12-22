@@ -1,6 +1,6 @@
 [wrap-git]
-url = https://github.com/frida/selinux.git
-revision = 6d5513fd8069e9ff9b7aa10970d34457b32970c8
+url = https://github.com/frida-forks/selinux.git
+revision = 507985d931eb1f0227218d5d845634e602426c20
 depth = 1
 
 [provide]

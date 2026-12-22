@@ -1,3 +1,5 @@
+using Efni;
+
 [CCode (gir_namespace = "FridaJDWP", gir_version = "1.0")]
 namespace Frida.JDWP {
 	public sealed class Client : GLib.Object, AsyncInitable {
@@ -588,6 +590,7 @@ namespace Frida.JDWP {
 		public ValueTag tag {
 			get;
 			construct;
+			default = BYTE;
 		}
 
 		public abstract string to_string ();
@@ -1109,6 +1112,7 @@ namespace Frida.JDWP {
 		public EventKind kind {
 			get;
 			construct;
+			default = SINGLE_STEP;
 		}
 
 		public EventRequestID request {
