@@ -61,7 +61,7 @@ int lchmod(const char *path, mode_t mode) {
 void
 _frida_agent_environment_init (void)
 {
-#ifdef HAVE_MUSL
+#if defined (HAVE_MUSL) && !defined (__OHOS__)
   static gboolean been_here = FALSE;
 
   if (been_here)
@@ -97,7 +97,9 @@ _frida_agent_environment_init (void)
 void
 _frida_agent_environment_deinit (void)
 {
-#ifndef HAVE_MUSL
+#if !defined (HAVE_MUSL) || defined (__OHOS__)
+  /* OHOS normal sessions use the mapper's immediate-unload path. Its ELF
+   * finalizers finish Gum/GLib teardown before deleting the mapper TLS key. */
   frida_libc_shim_prepare_to_deinit ();
 
   gum_shutdown ();

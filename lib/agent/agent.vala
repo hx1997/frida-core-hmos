@@ -231,7 +231,7 @@ namespace Frida.Agent {
 					return;
 				} else {
 					release_shared_instance ();
-#if MUSL
+#if MUSL && !OHOS
 					/* GLib registers a pthread TLS destructor for thread cleanup,
 					 * and musl does not run our library's teardown when the agent
 					 * is dlclose()d, so a thread exiting later would jump into
@@ -302,7 +302,7 @@ namespace Frida.Agent {
 					return;
 				} else {
 					release_shared_instance ();
-#if MUSL
+#if MUSL && !OHOS
 					/* GLib registers a pthread TLS destructor for thread cleanup,
 					 * and musl does not run our library's teardown when the agent
 					 * is dlclose()d, so a thread exiting later would jump into
